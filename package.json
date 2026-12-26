@@ -12,7 +12,7 @@
 	},
 	"scripts": {
 		"clean": "npm run clean --workspaces --if-present",
-		"build": "npm run build --workspace=@pi-sillytavern/core && npm run build --workspace=@pi-sillytavern/prompt-engine && npm run build --workspace=@pi-sillytavern/ai-bridge",
+		"build": "npm run build --workspace=@pi-sillytavern/core && npm run build --workspace=@pi-sillytavern/prompt-engine && npm run build --workspace=@pi-sillytavern/ai-bridge && npm run build --workspace=@pi-sillytavern/risu-compat",
 		"typecheck": "tsc --noEmit",
 		"lint": "biome check .",
 		"format": "biome format --write .",
