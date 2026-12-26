@@ -1,0 +1,366 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FauxProvider } from "@pi-sillytavern/ai-bridge";
+import { writeCharacterCardPng, writeZip } from "@pi-sillytavern/risu-compat";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createServer, type PiSillyTavernServer } from "../src/index.ts";
+
+// Minimal valid 1x1 transparent PNG
+const MINIMAL_PNG = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+	"base64",
+);
+
+interface ParsedSseEvent {
+	event: string;
+	data: any;
+}
+
+function parseSseStream(raw: string): ParsedSseEvent[] {
+	const events: ParsedSseEvent[] = [];
+	for (const frame of raw.split("\n\n")) {
+		const trimmed = frame.trim();
+		if (!trimmed) continue;
+		let event = "message";
+		const dataLines: string[] = [];
+		for (const line of trimmed.split("\n")) {
+			if (line.startsWith("event:")) event = line.slice(6).trim();
+			else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+		}
+		if (dataLines.length > 0) {
+			events.push({ event, data: JSON.parse(dataLines.join("\n")) });
+		}
+	}
+	return events;
+}
+
+describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
+	let tmpDir: string;
+	let server: PiSillyTavernServer;
+	let baseUrl: string;
+
+	beforeEach(async () => {
+		tmpDir = await mkdtemp(join(tmpdir(), "pi-st-server-test-"));
+		const faux = new FauxProvider({
+			defaultChunkSize: 24,
+			responses: [
+				{
+					reasoning: "Checking Tier 0 lore and archival rules.",
+					content:
+						'Greetings, traveler! Here is a status card:\n```html\n<div id="hud">Ready</div><script>window.TavernHelper.getVariables();</script>\n```',
+				},
+				{
+					reasoning: "Turn 2 reasoning with cached prefix.",
+					content: "The Orbital Archive remembers every turn while keeping the prefix byte-identical.",
+				},
+				{
+					reasoning: "Turn 3 reasoning.",
+					content: "Confirmed — cache hit ratio stays above 80% on consecutive turns.",
+				},
+			],
+		});
+
+		server = createServer({
+			port: 0,
+			host: "127.0.0.1",
+			dataDir: tmpDir,
+			fauxProvider: faux,
+		});
+		const info = await server.start();
+		baseUrl = info.url;
+	});
+
+	afterEach(async () => {
+		await server.stop();
+		await rm(tmpDir, { recursive: true, force: true });
+	});
+
+	it("serves /api/health and static web UI assets", async () => {
+		const healthRes = await fetch(`${baseUrl}/api/health`);
+		expect(healthRes.status).toBe(200);
+		const health = (await healthRes.json()) as { status: string; packages: string[] };
+		expect(health.status).toBe("ok");
+		expect(health.packages).toContain("@pi-sillytavern/core");
+
+		const indexRes = await fetch(`${baseUrl}/`);
+		expect(indexRes.status).toBe(200);
+		expect(indexRes.headers.get("content-type")).toContain("text/html");
+		const html = await indexRes.text();
+		expect(html).toContain("pi-sillytavern");
+		expect(html).toContain("Live Cache HUD");
+
+		const cssRes = await fetch(`${baseUrl}/styles.css`);
+		expect(cssRes.status).toBe(200);
+		expect(cssRes.headers.get("content-type")).toContain("text/css");
+	});
+
+	it("imports PNG/.charx card + ST preset, streams 2+ SSE turns with >80% cache hit rate, and executes TavernHelper iframe RPC", async () => {
+		// 1. Build a rich V3 character card with substantial static Tier 0 description + [InitialVariables]
+		const longWorldLore = "The Orbital Library of Alexandria floats in geosynchronous orbit above Earth. ".repeat(30);
+		const charCardJson = {
+			spec: "chara_card_v3",
+			spec_version: "3.0",
+			data: {
+				name: "Lyra",
+				description: `Lyra is the chief archivist of the Orbital Library. ${longWorldLore}`,
+				personality: "Calm, precise, deeply knowledgeable, and witty.",
+				scenario: "Inside the central crystal vault of the Orbital Library.",
+				first_mes: "Welcome to the vault, {{user}}.",
+				mes_example: "<START>\n{{user}}: Hello\n{{char}}: Welcome to the archive.",
+				system_prompt:
+					"You are Lyra, chief archivist. Maintain rich detail, consistent characterization, and concise prose.",
+				character_book: {
+					name: "Vault Book",
+					entries: [
+						{
+							id: 1,
+							keys: [],
+							comment: "[InitialVariables]",
+							content: "gold: 250\nrank: Initiate",
+							enabled: true,
+							constant: false,
+							insertion_order: 1,
+						},
+						{
+							id: 2,
+							keys: ["vault"],
+							comment: "Static Vault Lore",
+							content: `The vault preserves immutable static knowledge. ${"Archive protocol omega. ".repeat(20)}`,
+							enabled: true,
+							constant: true,
+							insertion_order: 2,
+						},
+					],
+				},
+				extensions: {},
+			},
+		};
+
+		// Import as .charx ZIP with an embedded asset
+		const assetBytes = new Uint8Array([1, 2, 3, 4, 5]);
+		const charxBytes = writeZip([
+			{ name: "card.json", data: new TextEncoder().encode(JSON.stringify(charCardJson)) },
+			{ name: "assets/emblem.png", data: assetBytes },
+		]);
+
+		const importCardRes = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/octet-stream",
+				"X-Filename": "lyra.charx",
+			},
+			body: Buffer.from(charxBytes),
+		});
+		expect(importCardRes.status).toBe(201);
+		const importedCard = (await importCardRes.json()) as {
+			kind: string;
+			format: string;
+			id: string;
+			name: string;
+			assetsCount: number;
+		};
+		expect(importedCard.kind).toBe("character");
+		expect(importedCard.format).toBe("charx");
+		expect(importedCard.name).toBe("Lyra");
+		expect(importedCard.assetsCount).toBe(1);
+
+		// Verify embedded .charx asset is served
+		const assetRes = await fetch(`${baseUrl}/api/assets/${encodeURIComponent(importedCard.id)}/assets/emblem.png`);
+		expect(assetRes.status).toBe(200);
+		const fetchedAsset = new Uint8Array(await assetRes.arrayBuffer());
+		expect(Array.from(fetchedAsset)).toEqual([1, 2, 3, 4, 5]);
+
+		// Also import a PNG V3 card
+		const pngBytes = writeCharacterCardPng(new Uint8Array(MINIMAL_PNG), {
+			id: "png-char",
+			spec: "chara_card_v3",
+			specVersion: "3.0",
+			name: "Nova",
+			description: "Starship navigator.",
+			personality: "Bold",
+			scenario: "Bridge",
+			firstMes: "Course laid in.",
+			mesExample: "",
+			creatorNotes: "",
+			systemPrompt: "Stay in character as Nova.",
+			postHistoryInstructions: "",
+			alternateGreetings: [],
+			tags: [],
+			creator: "test",
+			characterVersion: "1.0",
+			extensions: {},
+		});
+		const importPngRes = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: { "Content-Type": "application/octet-stream", "X-Filename": "nova.png" },
+			body: Buffer.from(pngBytes),
+		});
+		expect(importPngRes.status).toBe(201);
+
+		// 2. Import a SillyTavern OpenAI JSON preset
+		const stPreset = {
+			name: "Cache-First ST Preset",
+			temperature: 0.7,
+			openai_max_tokens: 1024,
+			prompts: [
+				{
+					identifier: "main",
+					name: "Main System",
+					role: "system",
+					content: `Follow all roleplay guidelines carefully. ${"Maintain immutable Tier 0 directives. ".repeat(15)}`,
+					enabled: true,
+				},
+				{
+					identifier: "chatHistory",
+					name: "Chat History",
+					marker: true,
+					enabled: true,
+				},
+			],
+			prompt_order: [
+				{
+					character_id: 100000,
+					order: [
+						{ identifier: "main", enabled: true },
+						{ identifier: "chatHistory", enabled: true },
+					],
+				},
+			],
+		};
+		const importPresetRes = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-Filename": "st-preset.json" },
+			body: JSON.stringify(stPreset),
+		});
+		expect(importPresetRes.status).toBe(201);
+		const importedPreset = (await importPresetRes.json()) as { kind: string; id: string; name: string };
+		expect(importedPreset.kind).toBe("preset");
+
+		// 3. Create a chat session
+		const createChatRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				characterId: importedCard.id,
+				presetId: importedPreset.id,
+			}),
+		});
+		expect(createChatRes.status).toBe(201);
+		const chat = (await createChatRes.json()) as { id: string; messages: Array<{ id: string; content: string }> };
+		expect(chat.messages.length).toBe(1);
+		expect(chat.messages[0].content).toContain("Welcome to the vault");
+
+		// 4. Stream Turn 1 via SSE
+		const turn1Res = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ userInput: "Show me the vault status." }),
+		});
+		expect(turn1Res.status).toBe(200);
+		expect(turn1Res.headers.get("content-type")).toContain("text/event-stream");
+		const turn1Events = parseSseStream(await turn1Res.text());
+
+		const turn1Meta = turn1Events.find((e) => e.event === "meta")?.data;
+		const turn1Thinking = turn1Events.filter((e) => e.event === "thinking");
+		const turn1Tokens = turn1Events.filter((e) => e.event === "token");
+		const turn1Done = turn1Events.find((e) => e.event === "done")?.data;
+
+		expect(turn1Meta?.prefixHash).toBeTruthy();
+		expect(turn1Thinking.length).toBeGreaterThan(0);
+		expect(turn1Tokens.length).toBeGreaterThan(0);
+		expect(turn1Done?.iframeBlocks?.length).toBe(1);
+		expect(turn1Done.iframeBlocks[0].wrappedHtml).toContain("window.TavernHelper");
+
+		// 5. Stream Turn 2 via SSE -> verify Tier 0 prefixHash stability & >80% cache hit rate
+		const turn2Res = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ userInput: "Tell me more about the archive." }),
+		});
+		expect(turn2Res.status).toBe(200);
+		const turn2Events = parseSseStream(await turn2Res.text());
+		const turn2Meta = turn2Events.find((e) => e.event === "meta")?.data;
+		const turn2Usage = turn2Events.find((e) => e.event === "usage")?.data;
+		const turn2Done = turn2Events.find((e) => e.event === "done")?.data;
+
+		expect(turn2Meta.prefixHash).toBe(turn1Meta.prefixHash);
+		expect(turn2Meta.tier0Preserved).toBe(true);
+		expect(turn2Meta.tier1PrefixPreserved).toBe(true);
+		expect(turn2Usage.cacheHitRate).toBeGreaterThan(0.8);
+		expect(turn2Done.cacheReport.expectedPrefixHitRatio).toBeGreaterThan(0.8);
+
+		// 6. Check /api/chats/:id/cache-diagnostics
+		const diagRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/cache-diagnostics`);
+		expect(diagRes.status).toBe(200);
+		const diag = (await diagRes.json()) as { turns: Array<{ prefixHash: string; cacheHitRate: number }> };
+		expect(diag.turns).toHaveLength(2);
+		expect(diag.turns[1].prefixHash).toBe(diag.turns[0].prefixHash);
+		expect(diag.turns[1].cacheHitRate).toBeGreaterThan(0.8);
+
+		// 7. Execute TavernHelper iframe RPC via /api/chats/:id/rpc
+		const rpcGetVarsRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-1",
+				method: "getVariables",
+				args: [{ type: "chat" }],
+			}),
+		});
+		expect(rpcGetVarsRes.status).toBe(200);
+		const rpcGetVars = (await rpcGetVarsRes.json()) as { result: Record<string, unknown> };
+		expect(rpcGetVars.result.gold).toBe(250);
+		expect(rpcGetVars.result.rank).toBe("Initiate");
+
+		const rpcSetVarsRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-2",
+				method: "insertOrAssignVariables",
+				args: [{ gold: 500 }, { type: "chat" }],
+			}),
+		});
+		expect(rpcSetVarsRes.status).toBe(200);
+
+		const rpcVerifyRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-3",
+				method: "getVariables",
+				args: [{ type: "chat" }],
+			}),
+		});
+		const rpcVerify = (await rpcVerifyRes.json()) as { result: Record<string, unknown> };
+		expect(rpcVerify.result.gold).toBe(500);
+
+		// Disallowed RPC method must be rejected
+		const rpcDeniedRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-4",
+				method: "constructor",
+				args: [],
+			}),
+		});
+		const rpcDenied = (await rpcDeniedRes.json()) as { error?: { code?: string } };
+		expect(rpcDenied.error?.code).toBe("METHOD_NOT_ALLOWED");
+
+		// 8. Slash command & message mutation
+		const slashRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ action: "slash", command: "/echo Hello from slash" }),
+		});
+		expect(slashRes.status).toBe(200);
+		const slashJson = (await slashRes.json()) as { slashResult: string };
+		expect(slashJson.slashResult).toBe("Hello from slash");
+	});
+});
