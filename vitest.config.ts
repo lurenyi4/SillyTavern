@@ -8,6 +8,7 @@ export default defineConfig({
 			"@pi-sillytavern/prompt-engine": fileURLToPath(new URL("./packages/prompt-engine/src/index.ts", import.meta.url)),
 			"@pi-sillytavern/ai-bridge": fileURLToPath(new URL("./packages/ai-bridge/src/index.ts", import.meta.url)),
 			"@pi-sillytavern/risu-compat": fileURLToPath(new URL("./packages/risu-compat/src/index.ts", import.meta.url)),
+			"@pi-sillytavern/plugin-compat": fileURLToPath(new URL("./packages/plugin-compat/src/index.ts", import.meta.url)),
 		},
 	},
 	test: {

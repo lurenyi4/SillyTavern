@@ -1,0 +1,90 @@
+// Part A: ST-Prompt-Template Engine
+export {
+	applyInjectDirectives,
+	type InjectDirective,
+	type InjectPosition,
+	type ParsedDecorators,
+	type ParsedInjectDirectivesResult,
+	parseDecorators,
+	parseInjectDirectives,
+} from "./prompt-template/decorators.ts";
+export {
+	compileEjsToCode,
+	containsEjsTags,
+	type EjsEvalContext,
+	type EjsEvalResult,
+	evaluateEjs,
+	evaluateTemplateExpression,
+	type GetVarOptions,
+	type InjectPromptOptions,
+	matchKeys,
+	type SetVarOptions,
+	type TemplatePromptInjection,
+} from "./prompt-template/ejs-engine.ts";
+export {
+	clamp,
+	cloneDeep,
+	get,
+	has,
+	isEmpty,
+	isPlainObject,
+	type LodashLite,
+	lodashLite,
+	merge,
+	type PathInput,
+	parsePath,
+	sample,
+	set,
+	uniq,
+	unset,
+} from "./prompt-template/lodash-lite.ts";
+export {
+	classifySpecialEntryTitle,
+	PromptTemplatePlugin,
+	type PromptTemplatePluginOptions,
+	parseInitialVariablesContent,
+	type RenderMessageResult,
+	type SeedInitialVariablesOptions,
+	type SpecialEntryKind,
+	seedInitialVariables,
+} from "./prompt-template/pipeline.ts";
+
+// Part B: JS-Slash-Runner (TavernHelper) Compatibility Runtime
+export {
+	DEFAULT_ALLOWED_RPC_METHODS,
+	type ExtractedIframeBlock,
+	type ExtractIframeBlocksResult,
+	extractIframeBlocks,
+	generateIframeClientShim,
+	type IframeClientShimOptions,
+	type IframeRpcEventPush,
+	IframeRpcHost,
+	type IframeRpcHostOptions,
+	type IframeRpcMessage,
+	type IframeRpcRequest,
+	type IframeRpcResponse,
+	type PostMessageTarget,
+	wrapIframeHtml,
+} from "./slash-runner/iframe-bridge.ts";
+export {
+	type GenerateConfig,
+	type GenerateRawConfig,
+	type HostGenerateCallback,
+	InMemoryTavernHost,
+	type InMemoryTavernHostOptions,
+	type SlashRunnerPromptInjection,
+	type TavernRuntimeHost,
+} from "./slash-runner/runtime.ts";
+export {
+	type CreateChatMessageInput,
+	type CreateChatMessagesOptions,
+	type FormatRegexOptions,
+	type GetChatMessagesOptions,
+	type InjectPromptInput,
+	type SetChatMessageInput,
+	type TavernChatMessage,
+	type TavernEventName,
+	TavernHelper,
+	tavern_events,
+	type VariableOption,
+} from "./slash-runner/tavern-helper.ts";

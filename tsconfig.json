@@ -6,7 +6,8 @@
 			"@pi-sillytavern/core": ["./packages/core/src/index.ts"],
 			"@pi-sillytavern/prompt-engine": ["./packages/prompt-engine/src/index.ts"],
 			"@pi-sillytavern/ai-bridge": ["./packages/ai-bridge/src/index.ts"],
-			"@pi-sillytavern/risu-compat": ["./packages/risu-compat/src/index.ts"]
+			"@pi-sillytavern/risu-compat": ["./packages/risu-compat/src/index.ts"],
+			"@pi-sillytavern/plugin-compat": ["./packages/plugin-compat/src/index.ts"]
 		}
 	},
 	"include": [
