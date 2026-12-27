@@ -657,4 +657,411 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 		const manualPayload = (await manualRes.json()) as { chat: { variables: Record<string, unknown> } };
 		expect(manualPayload.chat.variables.manual_clicked).toBe("orbit-pulse");
 	});
+
+	it("persists executeRpc mutations (setChatMessages, deleteChatMessages, rotateChatMessages, worldbooks, regexes, global vars) and slash /send across reloads", async () => {
+		const createRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ title: "RPC Persistence Test" }),
+		});
+		expect(createRes.status).toBe(201);
+		const chat = (await createRes.json()) as { id: string; messages: Array<{ id: string; content: string }> };
+
+		// Create 2 more messages via executeRpc
+		const createMsgsRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-1",
+				method: "createChatMessages",
+				args: [
+					[
+						{ role: "user", message: "Alpha message" },
+						{ role: "assistant", message: "Beta message" },
+					],
+				],
+			}),
+		});
+		expect(createMsgsRes.status).toBe(200);
+
+		// Edit message 1 via setChatMessages
+		const editRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-2",
+				method: "setChatMessages",
+				args: [[{ message_id: 1, message: "Alpha EDITED", name: "Captain" }]],
+			}),
+		});
+		expect(editRes.status).toBe(200);
+
+		let reloaded = await server.store.getChat(chat.id);
+		expect(reloaded?.messages).toHaveLength(3);
+		expect(reloaded?.messages[1].content).toBe("Alpha EDITED");
+		expect(reloaded?.messages[1].name).toBe("Captain");
+
+		// Rotate messages [1..2] so message 2 moves before message 1
+		const rotateRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-3",
+				method: "rotateChatMessages",
+				args: [1, 2, 2],
+			}),
+		});
+		expect(rotateRes.status).toBe(200);
+		reloaded = await server.store.getChat(chat.id);
+		expect(reloaded?.messages[1].content).toBe("Beta message");
+		expect(reloaded?.messages[2].content).toBe("Alpha EDITED");
+
+		// Delete message 1 via deleteChatMessages
+		const delRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-4",
+				method: "deleteChatMessages",
+				args: [[1]],
+			}),
+		});
+		expect(delRes.status).toBe(200);
+		reloaded = await server.store.getChat(chat.id);
+		expect(reloaded?.messages).toHaveLength(2);
+		expect(reloaded?.messages[1].content).toBe("Alpha EDITED");
+
+		// Worldbook createOrReplaceWorldbook + setLorebookEntries + deleteWorldbook persistence
+		const wbCreateRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-5",
+				method: "createOrReplaceWorldbook",
+				args: [
+					"Star Atlas",
+					[
+						{
+							uid: "star-1",
+							keys: ["sirius"],
+							secondaryKeys: [],
+							comment: "Sirius Entry",
+							content: "Brightest star in the night sky.",
+							constant: false,
+							selective: false,
+							insertionOrder: 10,
+							enabled: true,
+						},
+					],
+				],
+			}),
+		});
+		expect(wbCreateRes.status).toBe(200);
+		const storedWb = await server.store.getLorebook("wb-star-atlas");
+		expect(storedWb).not.toBeNull();
+		expect(storedWb?.entries[0].content).toBe("Brightest star in the night sky.");
+
+		const wbUpdateRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-6",
+				method: "setLorebookEntries",
+				args: ["Star Atlas", [{ uid: "star-1", content: "Binary star system in Canis Major." }]],
+			}),
+		});
+		expect(wbUpdateRes.status).toBe(200);
+		const updatedWb = await server.store.getLorebook("wb-star-atlas");
+		expect(updatedWb?.entries[0].content).toBe("Binary star system in Canis Major.");
+
+		// Global variable + regex script persistence
+		await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-7",
+				method: "insertOrAssignVariables",
+				args: [{ fleetStatus: "green" }, { type: "global" }],
+			}),
+		});
+		expect((await server.store.getGlobalVariables()).fleetStatus).toBe("green");
+
+		await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-8",
+				method: "replaceTavernRegexes",
+				args: [
+					[
+						{
+							id: "rx-1",
+							name: "Test Regex",
+							findRegex: "foo",
+							replaceString: "bar",
+							placement: ["display"],
+							disabled: false,
+						},
+					],
+				],
+			}),
+		});
+		const persistedRegexes = await server.store.listRegexScripts();
+		expect(persistedRegexes.some((r) => r.id === "rx-1")).toBe(true);
+
+		// Delete worldbook
+		await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-9",
+				method: "deleteWorldbook",
+				args: ["Star Atlas"],
+			}),
+		});
+		expect(await server.store.getLorebook("wb-star-atlas")).toBeNull();
+
+		// Slash command /send persists new message across reloads
+		const slashRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ action: "slash", command: "/send Hello from slash!" }),
+		});
+		expect(slashRes.status).toBe(200);
+		reloaded = await server.store.getChat(chat.id);
+		expect(reloaded?.messages.some((m) => m.content === "Hello from slash!")).toBe(true);
+	});
+
+	it("honors trigger stopped flag (aborting LLM call), wires runCommand, seeds defaultVariables, and resolves assets & buttons", async () => {
+		let llmCalls = 0;
+		const countingFaux = new FauxProvider({
+			responses: [
+				() => {
+					llmCalls++;
+					return { content: "LLM SHOULD NOT BE CALLED WHEN STOPPED" };
+				},
+			],
+		});
+		const triggerServer = createServer({
+			port: 0,
+			host: "127.0.0.1",
+			dataDir: join(tmpDir, "trigger-stop"),
+			fauxProvider: countingFaux,
+		});
+		const { url } = await triggerServer.start();
+
+		try {
+			const cardJson = {
+				spec: "chara_card_v3",
+				spec_version: "3.0",
+				data: {
+					name: "Sentinel",
+					description: "Security guardian.",
+					first_mes: "Ready! {{button::Scan Sector::scan_now}} {{img::badge}} {{asset::badge}}",
+					system_prompt: "You are Sentinel.",
+					assets: [{ type: "icon", uri: "embeded://assets/badge.png", name: "badge", ext: "png" }],
+					extensions: {
+						risuai: {
+							defaultVariables: "clearance=level-3\nshields=100",
+							triggerscript: [
+								{
+									comment: "V1 Command + Stop on forbidden keyword",
+									type: "input",
+									conditions: [],
+									effect: [{ type: "command", value: "/setvar key=cmd_ran yes" }, { type: "stop" }],
+								},
+								{
+									comment: "Lua button handler",
+									type: "start",
+									conditions: [],
+									effect: [
+										{
+											type: "triggerlua",
+											code: `
+												function onButtonClick(id, data)
+													setChatVar(id, "last_btn", tostring(data))
+												end
+											`,
+										},
+									],
+								},
+							],
+						},
+					},
+				},
+			};
+
+			const importRes = await fetch(`${url}/api/import`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", "X-Filename": "sentinel.json" },
+				body: JSON.stringify(cardJson),
+			});
+			expect(importRes.status).toBe(201);
+			const imported = (await importRes.json()) as { id: string };
+
+			const createRes = await fetch(`${url}/api/chats`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ characterId: imported.id }),
+			});
+			expect(createRes.status).toBe(201);
+			const chat = (await createRes.json()) as {
+				id: string;
+				variables: Record<string, unknown>;
+				messages: Array<{ displayContent: string }>;
+			};
+
+			// defaultVariables seeded
+			expect(chat.variables.clearance).toBe("level-3");
+			expect(chat.variables.shields).toBe("100");
+
+			// {{button::...}}, {{img::...}}, and {{asset::...}} resolved with /api/assets/<charId>/...
+			expect(chat.messages[0].displayContent).toContain('class="risu-trigger-btn"');
+			expect(chat.messages[0].displayContent).toContain('data-risu-trigger="scan_now"');
+			expect(chat.messages[0].displayContent).toContain(
+				`/api/assets/${encodeURIComponent(imported.id)}/assets/badge.png`,
+			);
+
+			// Clicking button via POST /api/chats/:id/trigger with triggerData
+			const triggerRes = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/trigger`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ mode: "manual", triggerData: "scan_now" }),
+			});
+			expect(triggerRes.status).toBe(200);
+			const triggerPayload = (await triggerRes.json()) as { chat: { variables: Record<string, unknown> } };
+			expect(triggerPayload.chat.variables.last_btn).toBe("scan_now");
+
+			// Generate with input trigger calling V1 command + stop -> LLM MUST NOT be called!
+			const genRes = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ userInput: "Trigger stop test" }),
+			});
+			expect(genRes.status).toBe(200);
+			const events = parseSseStream(await genRes.text());
+			const doneEvent = events.find((e) => e.event === "done");
+			expect(doneEvent?.data.stoppedByTrigger).toBe(true);
+			expect(llmCalls).toBe(0);
+
+			// V1 `command` effect persisted via runCommand -> TavernHelper.triggerSlash
+			const reloaded = await triggerServer.store.getChat(chat.id);
+			expect(reloaded?.variables.cmd_ran).toBe("yes");
+		} finally {
+			await triggerServer.stop();
+		}
+	});
+
+	it("supports regenerate / new swipe preserving Tier 0/1 prefix without duplicating messages", async () => {
+		const createRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ title: "Regenerate Test" }),
+		});
+		expect(createRes.status).toBe(201);
+		const chat = (await createRes.json()) as { id: string };
+
+		// Turn 1: generate initial assistant response
+		const t1Res = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ userInput: "Tell me a secret." }),
+		});
+		const t1Events = parseSseStream(await t1Res.text());
+		const t1Meta = t1Events.find((e) => e.event === "meta")?.data;
+		const t1Done = t1Events.find((e) => e.event === "done")?.data;
+		const firstMsgId = t1Done.message.id;
+		const firstContent = t1Done.message.content;
+
+		const beforeRegen = await server.store.getChat(chat.id);
+		expect(beforeRegen?.messages).toHaveLength(3); // firstMes + user + assistant
+
+		// Regenerate last assistant message as swipe 2
+		const regenRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ regenerate: true }),
+		});
+		expect(regenRes.status).toBe(200);
+		const regenEvents = parseSseStream(await regenRes.text());
+		const regenMeta = regenEvents.find((e) => e.event === "meta")?.data;
+		const regenDone = regenEvents.find((e) => e.event === "done")?.data;
+
+		// Tier 0 + Tier 1 prefix hash MUST stay 100% identical!
+		expect(regenMeta.prefixHash).toBe(t1Meta.prefixHash);
+		expect(regenMeta.stablePrefixHash).toBe(t1Meta.stablePrefixHash);
+		expect(regenMeta.tier0Preserved).toBe(true);
+		expect(regenMeta.tier1PrefixPreserved).toBe(true);
+
+		// Same message ID, now with 2 swipes and swipeId = 1
+		expect(regenDone.message.id).toBe(firstMsgId);
+		expect(regenDone.message.swipes).toHaveLength(2);
+		expect(regenDone.message.swipeId).toBe(1);
+		expect(regenDone.message.swipes[0].content).toBe(firstContent);
+		expect(regenDone.message.swipes[1].content).toBe(regenDone.message.content);
+		expect(regenDone.message.content).not.toBe(firstContent);
+
+		// Persisted cleanly without duplicating messages
+		const afterRegen = await server.store.getChat(chat.id);
+		expect(afterRegen?.messages).toHaveLength(3);
+		expect(afterRegen?.messages[2].swipes).toHaveLength(2);
+		expect(afterRegen?.messages[2].swipeId).toBe(1);
+	});
+
+	it("imports plaintext RisuAI module JSON (type: risuModule and type: risu) via /api/import", async () => {
+		const moduleJsonA = {
+			type: "risuModule",
+			module: {
+				id: "plaintext-mod-a",
+				name: "Plaintext Risu Module A",
+				description: "JSON module export",
+				lorebook: [{ key: "nebula", comment: "Nebula", content: "Nebula lore.", alwaysActive: true }],
+				regex: [{ comment: "Clean", in: "abc", out: "xyz", type: "editdisplay" }],
+				trigger: [{ comment: "On Start", type: "start", conditions: [], effect: [] }],
+			},
+		};
+		const resA = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-Filename": "mod-a.json" },
+			body: JSON.stringify(moduleJsonA),
+		});
+		expect(resA.status).toBe(201);
+		const bodyA = (await resA.json()) as {
+			kind: string;
+			format: string;
+			name: string;
+			regexScriptsCount: number;
+			triggerScriptsCount: number;
+		};
+		expect(bodyA.kind).toBe("module");
+		expect(bodyA.format).toBe("risum-json");
+		expect(bodyA.name).toBe("Plaintext Risu Module A");
+		expect(bodyA.regexScriptsCount).toBe(1);
+		expect(bodyA.triggerScriptsCount).toBe(1);
+
+		const moduleJsonB = {
+			type: "risu",
+			id: "plaintext-mod-b",
+			name: "Plaintext Risu Module B",
+			lorebook: [{ key: "pulsar", comment: "Pulsar", content: "Pulsar lore.", alwaysActive: false }],
+		};
+		const resB = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-Filename": "mod-b.json" },
+			body: JSON.stringify(moduleJsonB),
+		});
+		expect(resB.status).toBe(201);
+		const bodyB = (await resB.json()) as { kind: string; name: string };
+		expect(bodyB.kind).toBe("module");
+		expect(bodyB.name).toBe("Plaintext Risu Module B");
+	});
 });

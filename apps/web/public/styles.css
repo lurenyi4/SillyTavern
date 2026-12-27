@@ -429,6 +429,43 @@ body {
 	font-size: 12px;
 }
 
+.risu-trigger-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	margin: 2px 4px 2px 0;
+	padding: 4px 10px;
+	border-radius: 6px;
+	border: 1px solid rgba(110, 168, 254, 0.45);
+	background: rgba(110, 168, 254, 0.14);
+	color: var(--accent);
+	font-family: var(--font-sans);
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.risu-trigger-btn:hover:not(:disabled) {
+	background: var(--accent-strong);
+	border-color: var(--accent);
+	color: #081018;
+}
+
+.risu-trigger-btn:disabled {
+	opacity: 0.55;
+	cursor: wait;
+}
+
+.risu-asset-img {
+	max-width: 100%;
+	max-height: 360px;
+	border-radius: 8px;
+	border: 1px solid var(--border);
+	display: block;
+	margin: 6px 0;
+}
+
 .iframe-widget {
 	width: 100%;
 	min-height: 160px;

@@ -4,10 +4,11 @@ import {
 	isPngBuffer,
 	isRisumBuffer,
 	isZipBuffer,
+	type ParsedRisumModule,
 	parseCharacterCard,
 	parseLorebook,
 	parsePreset,
-	parseRisum,
+	parseRisumOrModuleJson,
 } from "@pi-sillytavern/risu-compat";
 import { type FileDataStore, type StoredModule, sanitizeId } from "./store.ts";
 
@@ -37,6 +38,10 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return undefined;
 }
 
+function looksLikeRisuModuleJson(obj: Record<string, unknown>): boolean {
+	return obj.type === "risuModule" || obj.type === "risu";
+}
+
 function looksLikePresetJson(obj: Record<string, unknown>): boolean {
 	return (
 		Array.isArray(obj.prompts) ||
@@ -53,9 +58,64 @@ function looksLikeLorebookJson(obj: Record<string, unknown>): boolean {
 	return (typeof obj.entries === "object" && obj.entries !== null) || Array.isArray(obj.lorebook);
 }
 
+async function saveParsedRisumModule(
+	store: FileDataStore,
+	parsed: ParsedRisumModule,
+	format: string,
+): Promise<ImportResult> {
+	const modId = sanitizeId(parsed.id || parsed.name || "risum-module", "mod");
+
+	let lorebook: Lorebook | undefined;
+	if (parsed.lorebookEntries.length > 0) {
+		lorebook = await store.saveLorebook({
+			id: sanitizeId(`${modId}-lorebook`, "lore"),
+			name: `${parsed.name} Lorebook`,
+			entries: parsed.lorebookEntries,
+		});
+	}
+
+	if (parsed.regexScripts.length > 0) {
+		await store.saveRegexScripts(modId, parsed.regexScripts);
+	}
+	if (parsed.triggerScripts.length > 0) {
+		await store.saveTriggerScripts(modId, parsed.triggerScripts);
+	}
+
+	const assetKeys: string[] = [];
+	for (const [assetName, assetBytes] of parsed.assets.entries()) {
+		await store.saveAsset(modId, assetName, assetBytes);
+		assetKeys.push(assetName);
+	}
+
+	const savedModule = await store.saveModule({
+		id: modId,
+		name: parsed.name,
+		description: parsed.description,
+		namespace: parsed.namespace,
+		lorebookId: lorebook?.id,
+		regexScripts: parsed.regexScripts,
+		triggerScripts: parsed.triggerScripts,
+		backgroundEmbedding: parsed.backgroundEmbedding,
+		assetKeys,
+		createdAt: Date.now(),
+	});
+
+	return {
+		kind: "module",
+		format,
+		id: savedModule.id,
+		name: savedModule.name,
+		module: savedModule,
+		lorebooks: lorebook ? [lorebook] : [],
+		regexScriptsCount: parsed.regexScripts.length,
+		triggerScriptsCount: parsed.triggerScripts.length,
+		assetsCount: assetKeys.length,
+	};
+}
+
 /**
  * Unified auto-detecting importer accepting `.png`, `.charx`, `.risum`, `.risup`,
- * `.risupreset`, and SillyTavern/RisuAI `.json` cards, presets, and lorebooks.
+ * `.risupreset`, and SillyTavern/RisuAI `.json` cards, presets, modules, and lorebooks.
  */
 export async function importArtifact(
 	store: FileDataStore,
@@ -72,57 +132,10 @@ export async function importArtifact(
 				? new TextEncoder().encode(data)
 				: new TextEncoder().encode(JSON.stringify(data));
 
-	// 1. `.risum` binary module
+	// 1. `.risum` binary (or plaintext JSON) module
 	if (ext === ".risum" || isRisumBuffer(bytes)) {
-		const parsed = parseRisum(bytes);
-		const modId = sanitizeId(parsed.id || parsed.name || "risum-module", "mod");
-
-		let lorebook: Lorebook | undefined;
-		if (parsed.lorebookEntries.length > 0) {
-			lorebook = await store.saveLorebook({
-				id: sanitizeId(`${modId}-lorebook`, "lore"),
-				name: `${parsed.name} Lorebook`,
-				entries: parsed.lorebookEntries,
-			});
-		}
-
-		if (parsed.regexScripts.length > 0) {
-			await store.saveRegexScripts(modId, parsed.regexScripts);
-		}
-		if (parsed.triggerScripts.length > 0) {
-			await store.saveTriggerScripts(modId, parsed.triggerScripts);
-		}
-
-		const assetKeys: string[] = [];
-		for (const [assetName, assetBytes] of parsed.assets.entries()) {
-			await store.saveAsset(modId, assetName, assetBytes);
-			assetKeys.push(assetName);
-		}
-
-		const savedModule = await store.saveModule({
-			id: modId,
-			name: parsed.name,
-			description: parsed.description,
-			namespace: parsed.namespace,
-			lorebookId: lorebook?.id,
-			regexScripts: parsed.regexScripts,
-			triggerScripts: parsed.triggerScripts,
-			backgroundEmbedding: parsed.backgroundEmbedding,
-			assetKeys,
-			createdAt: Date.now(),
-		});
-
-		return {
-			kind: "module",
-			format: "risum",
-			id: savedModule.id,
-			name: savedModule.name,
-			module: savedModule,
-			lorebooks: lorebook ? [lorebook] : [],
-			regexScriptsCount: parsed.regexScripts.length,
-			triggerScriptsCount: parsed.triggerScripts.length,
-			assetsCount: assetKeys.length,
-		};
+		const parsed = parseRisumOrModuleJson(bytes);
+		return saveParsedRisumModule(store, parsed, isRisumBuffer(bytes) ? "risum" : "risum-json");
 	}
 
 	// 2. `.risup` / `.risupreset` encrypted/compressed preset
@@ -185,7 +198,7 @@ export async function importArtifact(
 		};
 	}
 
-	// 4. JSON payload (auto-detect card vs preset vs lorebook)
+	// 4. JSON payload (auto-detect RisuAI module vs preset vs lorebook vs card)
 	const jsonObj =
 		typeof data === "object" && !(data instanceof Uint8Array)
 			? data
@@ -193,6 +206,11 @@ export async function importArtifact(
 	const record = asRecord(jsonObj);
 	if (!record) {
 		throw new Error("Unsupported import payload: expected binary card/module/preset or JSON object");
+	}
+
+	if (looksLikeRisuModuleJson(record)) {
+		const parsed = parseRisumOrModuleJson(record);
+		return saveParsedRisumModule(store, parsed, "risum-json");
 	}
 
 	if (looksLikePresetJson(record)) {

@@ -11,6 +11,7 @@ export interface BenchCacheOptions {
 	turns?: number;
 	provider?: "faux" | "gemini" | "deepseek";
 	model?: string;
+	maxContextTokens?: number;
 }
 
 export interface BenchTurnRow {
@@ -25,6 +26,7 @@ export interface BenchTurnRow {
 	expectedHitRate: number;
 	tier0Preserved: boolean;
 	tier1Preserved: boolean;
+	checkpointIndex: number;
 	warnings: string[];
 }
 
@@ -106,6 +108,7 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 	const history: ChatMessage[] = [];
 	const rows: BenchTurnRow[] = [];
 	let prevCompiled: CompiledPrompt | undefined;
+	let previousCheckpointIndex = 0;
 
 	for (let t = 0; t < turnCount; t++) {
 		const userInput = SAMPLE_PROMPTS[t % SAMPLE_PROMPTS.length];
@@ -115,7 +118,12 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 			lorebooks,
 			history,
 			userInput,
+			options: {
+				previousCheckpointIndex,
+				...(options.maxContextTokens !== undefined ? { maxContextTokens: options.maxContextTokens } : {}),
+			},
 		});
+		previousCheckpointIndex = compiled.tier1.checkpointIndex;
 
 		const comparison = prevCompiled ? analyzer.compare(prevCompiled, compiled) : undefined;
 		const res = await llmProvider.complete({
@@ -135,6 +143,7 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 			expectedHitRate: comparison?.expectedPrefixHitRatio ?? 0,
 			tier0Preserved: comparison?.tier0Preserved ?? true,
 			tier1Preserved: comparison?.tier1PrefixPreserved ?? true,
+			checkpointIndex: compiled.tier1.checkpointIndex,
 			warnings: comparison?.warnings ?? compiled.warnings,
 		});
 

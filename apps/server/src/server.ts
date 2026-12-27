@@ -407,8 +407,13 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			}
 
 			if (sub === "trigger" && method === "POST") {
-				const body = await readJsonBody<{ triggerName?: string; data?: string }>(req);
-				const triggerRes = await orchestrator.runManualTrigger(chatId, body);
+				const body = await readJsonBody<{ triggerName?: string; data?: string; triggerData?: string; mode?: string }>(
+					req,
+				);
+				const triggerRes = await orchestrator.runManualTrigger(chatId, {
+					triggerName: body.triggerName,
+					data: body.data ?? body.triggerData,
+				});
 				sendJson(res, 200, triggerRes);
 				return;
 			}

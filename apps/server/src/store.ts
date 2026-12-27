@@ -9,6 +9,7 @@ import {
 	type Preset,
 	type RegexScript,
 	type TriggerScript,
+	type VariableMap,
 } from "@pi-sillytavern/core";
 
 export interface StoredModule {
@@ -111,6 +112,7 @@ export class FileDataStore {
 	private readonly regexDir: string;
 	private readonly triggersDir: string;
 	private readonly assetsDir: string;
+	private readonly variablesDir: string;
 	private readonly settingsPath: string;
 
 	constructor(dataDir = "./data") {
@@ -122,6 +124,7 @@ export class FileDataStore {
 		this.regexDir = join(this.dataDir, "regex");
 		this.triggersDir = join(this.dataDir, "triggers");
 		this.assetsDir = join(this.dataDir, "assets");
+		this.variablesDir = join(this.dataDir, "variables");
 		this.settingsPath = join(this.dataDir, "settings.json");
 		this.chatStore = new JsonlChatStore({ directory: join(this.dataDir, "chats") });
 	}
@@ -135,6 +138,7 @@ export class FileDataStore {
 			mkdir(this.regexDir, { recursive: true }),
 			mkdir(this.triggersDir, { recursive: true }),
 			mkdir(this.assetsDir, { recursive: true }),
+			mkdir(this.variablesDir, { recursive: true }),
 			mkdir(this.chatStore.directory, { recursive: true }),
 		]);
 	}
@@ -322,6 +326,28 @@ export class FileDataStore {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
 			throw error;
 		}
+	}
+
+	// ---- Scoped Variables (global / character / preset) ----
+
+	async getGlobalVariables(): Promise<VariableMap> {
+		const saved = await readJsonFile<VariableMap>(join(this.variablesDir, "global.json"));
+		return saved ?? {};
+	}
+
+	async saveGlobalVariables(variables: VariableMap): Promise<void> {
+		await atomicWriteJson(join(this.variablesDir, "global.json"), variables);
+	}
+
+	async getScopedVariables(scope: "character" | "preset", ownerId: string): Promise<VariableMap> {
+		assertSafeId(ownerId);
+		const saved = await readJsonFile<VariableMap>(join(this.variablesDir, `${scope}-${ownerId}.json`));
+		return saved ?? {};
+	}
+
+	async saveScopedVariables(scope: "character" | "preset", ownerId: string, variables: VariableMap): Promise<void> {
+		const safeOwner = sanitizeId(ownerId, scope);
+		await atomicWriteJson(join(this.variablesDir, `${scope}-${safeOwner}.json`), variables);
 	}
 
 	// ---- Chats (via JsonlChatStore) ----
