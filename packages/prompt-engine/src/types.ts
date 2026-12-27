@@ -26,6 +26,8 @@ export interface PromptCompileOptions {
 	compactToRatio?: number;
 	/** Minimum number of recent history turns to preserve during compaction (default: 4). */
 	minPreservedTurns?: number;
+	/** Previous sticky compaction checkpoint index to preserve across turns until the active window exceeds maxContextTokens again. */
+	previousCheckpointIndex?: number;
 	/** Custom deterministic token estimator. Defaults to a fast char/CJK heuristic. */
 	tokenEstimator?: TokenEstimator;
 	/** Include character example dialogue (`mesExample`) in Tier 0 (default: true). */

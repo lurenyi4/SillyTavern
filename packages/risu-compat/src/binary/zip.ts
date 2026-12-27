@@ -28,9 +28,11 @@ export function isZipBuffer(data: Uint8Array): boolean {
 }
 
 /**
- * Finds the End of Central Directory (EOCD) record offset scanning backwards from the end.
+ * Finds the End of Central Directory (EOCD) record offset scanning backwards from the end,
+ * returning -1 if none is found.
  */
-function findEocdOffset(data: Uint8Array, view: DataView): number {
+function findEocdOffsetOrNegative(data: Uint8Array, view: DataView): number {
+	if (data.length < 22) return -1;
 	const minOffset = Math.max(0, data.length - 65557);
 	for (let offset = data.length - 22; offset >= minOffset; offset--) {
 		if (view.getUint32(offset, true) === EOCD_SIG) {
@@ -40,11 +42,75 @@ function findEocdOffset(data: Uint8Array, view: DataView): number {
 			}
 		}
 	}
-	throw new Error("Invalid ZIP archive: End of Central Directory record not found");
+	return -1;
 }
 
 /**
- * Reads all non-directory file entries from a ZIP archive (supports Stored method 0 and Deflate method 8).
+ * Finds the End of Central Directory (EOCD) record offset scanning backwards from the end.
+ */
+function findEocdOffset(data: Uint8Array, view: DataView): number {
+	const offset = findEocdOffsetOrNegative(data, view);
+	if (offset < 0) {
+		throw new Error("Invalid ZIP archive: End of Central Directory record not found");
+	}
+	return offset;
+}
+
+/**
+ * Returns the byte offset where an embedded or standard ZIP archive begins (0 for standard ZIP,
+ * >0 for JPEG+ZIP polyglot), or -1 if the buffer does not end with a valid ZIP EOCD record.
+ */
+export function findZipStartOffset(data: Uint8Array): number {
+	if (data.length < 22) return -1;
+	const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+	const eocdOffset = findEocdOffsetOrNegative(data, view);
+	if (eocdOffset < 0) return -1;
+
+	const totalEntries = view.getUint16(eocdOffset + 10, true);
+	const centralDirSize = view.getUint32(eocdOffset + 12, true);
+	const centralDirOffset = view.getUint32(eocdOffset + 16, true);
+	if (centralDirOffset + centralDirSize > eocdOffset) return -1;
+
+	const zipBaseOffset = eocdOffset - centralDirSize - centralDirOffset;
+	if (zipBaseOffset < 0) return -1;
+
+	if (totalEntries === 0) {
+		return zipBaseOffset;
+	}
+
+	const resolvedCdOffset =
+		centralDirOffset + 46 <= data.length && view.getUint32(centralDirOffset, true) === CENTRAL_DIR_HEADER_SIG
+			? centralDirOffset
+			: centralDirOffset + zipBaseOffset;
+
+	if (resolvedCdOffset + 46 > data.length || view.getUint32(resolvedCdOffset, true) !== CENTRAL_DIR_HEADER_SIG) {
+		return -1;
+	}
+
+	const rawFirstLocalOffset = view.getUint32(resolvedCdOffset + 42, true);
+	const resolvedFirstLocal =
+		rawFirstLocalOffset + 30 <= data.length && view.getUint32(rawFirstLocalOffset, true) === LOCAL_FILE_HEADER_SIG
+			? rawFirstLocalOffset
+			: rawFirstLocalOffset + zipBaseOffset;
+
+	if (resolvedFirstLocal + 30 > data.length || view.getUint32(resolvedFirstLocal, true) !== LOCAL_FILE_HEADER_SIG) {
+		return -1;
+	}
+
+	return zipBaseOffset > 0 ? zipBaseOffset : resolvedFirstLocal;
+}
+
+/**
+ * Scans backwards for a valid ZIP End of Central Directory (EOCD) record,
+ * supporting both standard ZIP buffers and polyglot (e.g. JPEG + ZIP `.charx`) archives.
+ */
+export function hasZipEocd(data: Uint8Array): boolean {
+	return findZipStartOffset(data) >= 0;
+}
+
+/**
+ * Reads all non-directory file entries from a ZIP archive (supports Stored method 0 and Deflate method 8),
+ * including offset-adjusted and raw-concatenated polyglot (e.g. JPEG + ZIP `.charx`) archives.
  */
 export function readZip(data: Uint8Array): Map<string, Uint8Array> {
 	if (data.length < 22) {
@@ -57,12 +123,24 @@ export function readZip(data: Uint8Array): Map<string, Uint8Array> {
 	const centralDirSize = view.getUint32(eocdOffset + 12, true);
 	const centralDirOffset = view.getUint32(eocdOffset + 16, true);
 
-	if (centralDirOffset + centralDirSize > data.length) {
+	const zipBaseOffset =
+		centralDirOffset + centralDirSize <= eocdOffset ? eocdOffset - centralDirSize - centralDirOffset : -1;
+	if (zipBaseOffset < 0) {
+		throw new Error("Invalid ZIP archive: Central Directory out of bounds");
+	}
+
+	const effectiveCentralDirOffset =
+		totalEntries === 0 ||
+		(centralDirOffset + 46 <= data.length && view.getUint32(centralDirOffset, true) === CENTRAL_DIR_HEADER_SIG)
+			? centralDirOffset
+			: centralDirOffset + zipBaseOffset;
+
+	if (effectiveCentralDirOffset + centralDirSize > data.length) {
 		throw new Error("Invalid ZIP archive: Central Directory out of bounds");
 	}
 
 	const entries = new Map<string, Uint8Array>();
-	let offset = centralDirOffset;
+	let offset = effectiveCentralDirOffset;
 
 	for (let i = 0; i < totalEntries; i++) {
 		if (offset + 46 > data.length || view.getUint32(offset, true) !== CENTRAL_DIR_HEADER_SIG) {
@@ -74,7 +152,11 @@ export function readZip(data: Uint8Array): Map<string, Uint8Array> {
 		const fileNameLength = view.getUint16(offset + 28, true);
 		const extraFieldLength = view.getUint16(offset + 30, true);
 		const commentLength = view.getUint16(offset + 32, true);
-		const localHeaderOffset = view.getUint32(offset + 42, true);
+		const rawLocalHeaderOffset = view.getUint32(offset + 42, true);
+		const localHeaderOffset =
+			rawLocalHeaderOffset + 30 <= data.length && view.getUint32(rawLocalHeaderOffset, true) === LOCAL_FILE_HEADER_SIG
+				? rawLocalHeaderOffset
+				: rawLocalHeaderOffset + zipBaseOffset;
 
 		const nameBytes = data.subarray(offset + 46, offset + 46 + fileNameLength);
 		const name = textDecoder.decode(nameBytes);

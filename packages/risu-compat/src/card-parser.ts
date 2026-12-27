@@ -1,7 +1,7 @@
 import { inflateSync } from "node:zlib";
 import type { CharacterAsset, CharacterCard, Lorebook, RegexScript } from "@pi-sillytavern/core";
 import { crc32Parts } from "./binary/crc32.ts";
-import { isZipBuffer, readZip } from "./binary/zip.ts";
+import { findZipStartOffset, hasZipEocd, isZipBuffer, readZip } from "./binary/zip.ts";
 import { parseLorebook } from "./lorebook-parser.ts";
 import { normalizeRegexScripts } from "./regex-engine.ts";
 import { type ParsedRisumModule, parseRisum } from "./risum-parser.ts";
@@ -59,6 +59,10 @@ export function isPngBuffer(data: Uint8Array): boolean {
 		if (data[i] !== PNG_SIGNATURE[i]) return false;
 	}
 	return true;
+}
+
+function isJpegBuffer(data: Uint8Array): boolean {
+	return data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
 }
 
 function parsePngChunks(data: Uint8Array): PngChunk[] {
@@ -263,6 +267,7 @@ function parsePngCard(bytes: Uint8Array): ParsedCharacterBundle {
 	const chunks = parsePngChunks(bytes);
 	let ccv3Text: string | null = null;
 	let charaText: string | null = null;
+	const assets = new Map<string, Uint8Array>();
 
 	for (const chunk of chunks) {
 		if (chunk.type !== "tEXt" && chunk.type !== "iTXt") continue;
@@ -273,6 +278,12 @@ function parsePngCard(bytes: Uint8Array): ParsedCharacterBundle {
 			ccv3Text = parsed.text;
 		} else if (lowerKey === "chara") {
 			charaText = parsed.text;
+		} else if (lowerKey.startsWith("chara-ext-asset_")) {
+			const rawSuffix = parsed.keyword.slice("chara-ext-asset_".length);
+			const assetId = rawSuffix.startsWith(":") ? rawSuffix.slice(1) : rawSuffix;
+			if (assetId) {
+				assets.set(`__asset:${assetId}`, new Uint8Array(Buffer.from(parsed.text.trim(), "base64")));
+			}
 		}
 	}
 
@@ -291,7 +302,7 @@ function parsePngCard(bytes: Uint8Array): ParsedCharacterBundle {
 		lorebooks,
 		regexScripts,
 		modules: [],
-		assets: new Map(),
+		assets,
 		avatar: new Uint8Array(bytes),
 	};
 }
@@ -347,6 +358,14 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
 		}
 	}
 
+	// Preserve leading JPEG bytes as avatar for JPEG+ZIP polyglot .charx files when no icon asset was found
+	if (!avatar && isJpegBuffer(bytes)) {
+		const zipStart = findZipStartOffset(bytes);
+		if (zipStart > 0) {
+			avatar = bytes.slice(0, zipStart);
+		}
+	}
+
 	return {
 		format: "charx",
 		card,
@@ -359,7 +378,7 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
 }
 
 /**
- * Auto-detects and parses a Character Card from PNG (V2/V3), `.charx` (ZIP), or JSON (V1/V2/V3).
+ * Auto-detects and parses a Character Card from PNG (V2/V3), `.charx` (ZIP or JPEG polyglot), or JSON (V1/V2/V3).
  */
 export function parseCharacterCard(input: Uint8Array | string, filename?: string): ParsedCharacterBundle {
 	if (typeof input === "string") {
@@ -379,7 +398,7 @@ export function parseCharacterCard(input: Uint8Array | string, filename?: string
 		return parsePngCard(input);
 	}
 
-	if (isZipBuffer(input) || filename?.toLowerCase().endsWith(".charx")) {
+	if (isZipBuffer(input) || (isJpegBuffer(input) && hasZipEocd(input)) || filename?.toLowerCase().endsWith(".charx")) {
 		return parseCharxCard(input);
 	}
 

@@ -1,5 +1,11 @@
 import { GoogleGenAI } from "@google/genai";
-import { computeGeminiCacheStats, formatForGemini, type GeminiUsageMetadataLike } from "@pi-sillytavern/prompt-engine";
+import {
+	computeGeminiCacheStats,
+	formatForGemini,
+	type GeminiContent,
+	type GeminiUsageMetadataLike,
+	sha256Hex,
+} from "@pi-sillytavern/prompt-engine";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
 import { createEmptyUsage, normalizeUsage } from "../usage.ts";
 
@@ -46,6 +52,8 @@ export interface GeminiProviderOptions {
 	client?: GeminiClientLike;
 	/** Default minimum tokens to trigger explicit `cachedContents` (default: 4096). */
 	defaultExplicitCacheMinTokens?: number;
+	/** Uncached Tier 1 token delta threshold before recreating explicit `cachedContents` (default: 4096). */
+	explicitCacheRefreshDeltaTokens?: number;
 	/** Default TTL in seconds for explicit caches (default: 3600). */
 	defaultTtlSeconds?: number;
 	/** Default refresh window in seconds before expiry (default: 300). */
@@ -58,6 +66,41 @@ interface ExplicitCacheEntry {
 	name: string;
 	expiresAtMs: number;
 	tokenCount: number;
+	cachedMessageCount: number;
+	cachedTier1Tokens: number;
+	cachedPrefixHash: string;
+}
+
+function computePrefixSliceHash(
+	systemInstruction: GeminiContent | undefined,
+	contents: readonly GeminiContent[],
+	count: number,
+): string {
+	return sha256Hex(
+		JSON.stringify({
+			systemInstruction: systemInstruction ?? null,
+			contents: contents.slice(0, count),
+		}),
+	);
+}
+
+function mergeAlternatingContents(head: readonly GeminiContent[], tail: readonly GeminiContent[]): GeminiContent[] {
+	if (head.length === 0) {
+		return tail.map((item) => ({ role: item.role, parts: [...item.parts] }));
+	}
+	const merged: GeminiContent[] = head.map((item) => ({
+		role: item.role,
+		parts: [...item.parts],
+	}));
+	for (const item of tail) {
+		const last = merged[merged.length - 1];
+		if (last && last.role === item.role) {
+			last.parts = [...last.parts, ...item.parts];
+		} else {
+			merged.push({ role: item.role, parts: [...item.parts] });
+		}
+	}
+	return merged;
 }
 
 /**
@@ -65,7 +108,8 @@ interface ExplicitCacheEntry {
  *
  * Features:
  * - Automatic Explicit Context Caching (`cachedContents`) when static Tier 0 + Tier 1 prefix
- *   meets the token threshold, with automatic reuse by `(model, prefixHash)` and TTL refresh.
+ *   meets the token threshold, with checkpointed reuse by `(model, tier0Hash)` across turns
+ *   and TTL refresh.
  * - Graceful fallback to Implicit Caching when explicit caching is disabled, below threshold,
  *   or unavailable for a model.
  * - Normalized `UsageMetrics` with `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`,
@@ -75,6 +119,7 @@ export class GeminiProvider implements LLMProvider {
 	readonly name = "gemini";
 	private readonly client: GeminiClientLike;
 	private readonly explicitCacheMinTokens: number;
+	private readonly explicitCacheRefreshDeltaTokens: number;
 	private readonly defaultTtlSeconds: number;
 	private readonly defaultRefreshThresholdSeconds: number;
 	private readonly now: () => number;
@@ -83,6 +128,7 @@ export class GeminiProvider implements LLMProvider {
 	constructor(options: GeminiProviderOptions = {}) {
 		this.client = options.client ?? (new GoogleGenAI({ apiKey: options.apiKey }) as unknown as GeminiClientLike);
 		this.explicitCacheMinTokens = options.defaultExplicitCacheMinTokens ?? 4096;
+		this.explicitCacheRefreshDeltaTokens = options.explicitCacheRefreshDeltaTokens ?? 4096;
 		this.defaultTtlSeconds = options.defaultTtlSeconds ?? 3600;
 		this.defaultRefreshThresholdSeconds = options.defaultRefreshThresholdSeconds ?? 300;
 		this.now = options.now ?? (() => Date.now());
@@ -101,9 +147,10 @@ export class GeminiProvider implements LLMProvider {
 		model: string,
 		formatted: ReturnType<typeof formatForGemini>,
 		request: GenerateRequest,
-	): Promise<{ cacheName?: string; cacheWriteTokens: number; cacheKey: string }> {
+	): Promise<{ cacheName?: string; cacheWriteTokens: number; cacheKey: string; cachedMessageCount?: number }> {
 		const cacheOpts = request.cache;
-		const cacheKey = `${model}:${formatted.cacheablePrefix.prefixHash}`;
+		const tier0Hash = request.compiledPrompt.tier0.prefixHash;
+		const cacheKey = `${model}:${tier0Hash}`;
 
 		if (cacheOpts?.enabled === false || !this.client.caches) {
 			return { cacheWriteTokens: 0, cacheKey };
@@ -115,26 +162,44 @@ export class GeminiProvider implements LLMProvider {
 
 		const ttlSeconds = cacheOpts?.ttlSeconds ?? this.defaultTtlSeconds;
 		const refreshThresholdMs = (cacheOpts?.refreshThresholdSeconds ?? this.defaultRefreshThresholdSeconds) * 1000;
+		const refreshDeltaTokens = cacheOpts?.explicitCacheRefreshDeltaTokens ?? this.explicitCacheRefreshDeltaTokens;
+		const currentTier1Tokens = request.compiledPrompt.tier1.estimatedTokens;
 		const nowMs = this.now();
 
 		const existing = this.cacheRegistry.get(cacheKey);
 		if (existing && existing.expiresAtMs > nowMs) {
-			// Refresh TTL if approaching expiry
-			if (existing.expiresAtMs - nowMs <= refreshThresholdMs) {
-				try {
-					const updated = await this.client.caches.update({
-						name: existing.name,
-						config: { ttl: `${ttlSeconds}s` },
-					});
-					existing.expiresAtMs = updated.expireTime ? Date.parse(updated.expireTime) : nowMs + ttlSeconds * 1000;
-				} catch {
-					// If refresh fails while still valid, keep using the existing handle
+			const hasMatchingPrefix =
+				formatted.cacheablePrefix.contents.length >= existing.cachedMessageCount &&
+				computePrefixSliceHash(
+					formatted.cacheablePrefix.systemInstruction,
+					formatted.cacheablePrefix.contents,
+					existing.cachedMessageCount,
+				) === existing.cachedPrefixHash;
+			const uncachedTier1Delta = Math.max(0, currentTier1Tokens - existing.cachedTier1Tokens);
+
+			if (hasMatchingPrefix && uncachedTier1Delta < refreshDeltaTokens) {
+				// Refresh TTL if approaching expiry
+				if (existing.expiresAtMs - nowMs <= refreshThresholdMs) {
+					try {
+						const updated = await this.client.caches.update({
+							name: existing.name,
+							config: { ttl: `${ttlSeconds}s` },
+						});
+						existing.expiresAtMs = updated.expireTime ? Date.parse(updated.expireTime) : nowMs + ttlSeconds * 1000;
+					} catch {
+						// If refresh fails while still valid, keep using the existing handle
+					}
 				}
+				return {
+					cacheName: existing.name,
+					cacheWriteTokens: 0,
+					cacheKey,
+					cachedMessageCount: existing.cachedMessageCount,
+				};
 			}
-			return { cacheName: existing.name, cacheWriteTokens: 0, cacheKey };
 		}
 
-		// Create new explicit cachedContent
+		// Create new explicit cachedContent checkpoint
 		try {
 			const displayPrefix = cacheOpts?.cacheKeyPrefix ?? "pi-st";
 			const created = await this.client.caches.create({
@@ -152,12 +217,16 @@ export class GeminiProvider implements LLMProvider {
 			if (created.name) {
 				const expiresAtMs = created.expireTime ? Date.parse(created.expireTime) : nowMs + ttlSeconds * 1000;
 				const tokenCount = created.usageMetadata?.totalTokenCount ?? formatted.cacheablePrefix.estimatedTokens;
+				const cachedMessageCount = formatted.cacheablePrefix.contents.length;
 				this.cacheRegistry.set(cacheKey, {
 					name: created.name,
 					expiresAtMs,
 					tokenCount,
+					cachedMessageCount,
+					cachedTier1Tokens: currentTier1Tokens,
+					cachedPrefixHash: formatted.cacheablePrefix.prefixHash,
 				});
-				return { cacheName: created.name, cacheWriteTokens: tokenCount, cacheKey };
+				return { cacheName: created.name, cacheWriteTokens: tokenCount, cacheKey, cachedMessageCount };
 			}
 		} catch {
 			// Fall back seamlessly to implicit caching
@@ -169,7 +238,7 @@ export class GeminiProvider implements LLMProvider {
 	async *stream(request: GenerateRequest): AsyncGenerator<StreamEvent, void, unknown> {
 		const minTokens = request.cache?.explicitCacheMinTokens ?? this.explicitCacheMinTokens;
 		const formatted = formatForGemini(request.compiledPrompt, { explicitCacheMinTokens: minTokens });
-		const { cacheName, cacheWriteTokens, cacheKey } = await this.resolveExplicitCache(
+		const { cacheName, cacheWriteTokens, cacheKey, cachedMessageCount } = await this.resolveExplicitCache(
 			request.model,
 			formatted,
 			request,
@@ -199,7 +268,13 @@ export class GeminiProvider implements LLMProvider {
 			config.systemInstruction = formatted.systemInstruction;
 		}
 
-		const contents = explicitCacheUsed ? formatted.suffixContents : formatted.contents;
+		const contents =
+			explicitCacheUsed && cachedMessageCount !== undefined
+				? mergeAlternatingContents(
+						formatted.cacheablePrefix.contents.slice(cachedMessageCount),
+						formatted.suffixContents,
+					)
+				: formatted.contents;
 
 		let content = "";
 		let reasoning = "";

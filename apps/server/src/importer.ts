@@ -1,5 +1,6 @@
 import type { CharacterCard, Lorebook, Preset, RegexScript } from "@pi-sillytavern/core";
 import {
+	hasZipEocd,
 	isPngBuffer,
 	isRisumBuffer,
 	isZipBuffer,
@@ -120,7 +121,7 @@ export async function importArtifact(
 
 	// 2. `.risup` / `.risupreset` encrypted/compressed preset
 	if (ext === ".risup" || ext === ".risupreset") {
-		const parsed = parsePreset(bytes);
+		const parsed = parsePreset(bytes, filename || undefined);
 		const saved = await store.savePreset(parsed.preset);
 		return {
 			kind: "preset",
@@ -133,9 +134,9 @@ export async function importArtifact(
 		};
 	}
 
-	// 3. `.png` or `.charx` (ZIP) character cards
-	if (ext === ".png" || ext === ".charx" || isPngBuffer(bytes) || isZipBuffer(bytes)) {
-		const bundle = parseCharacterCard(bytes);
+	// 3. `.png` or `.charx` (ZIP / JPEG polyglot) character cards
+	if (ext === ".png" || ext === ".charx" || isPngBuffer(bytes) || isZipBuffer(bytes) || hasZipEocd(bytes)) {
+		const bundle = parseCharacterCard(bytes, filename || undefined);
 		const savedCard = await store.saveCharacter(bundle.card);
 
 		const savedLorebooks: Lorebook[] = [];
@@ -184,7 +185,7 @@ export async function importArtifact(
 	}
 
 	if (looksLikePresetJson(record)) {
-		const parsed = parsePreset(bytes);
+		const parsed = parsePreset(bytes, filename || undefined);
 		const saved = await store.savePreset(parsed.preset);
 		return {
 			kind: "preset",
@@ -214,7 +215,7 @@ export async function importArtifact(
 	}
 
 	// Default JSON fallback: Character Card V1/V2/V3
-	const bundle = parseCharacterCard(bytes);
+	const bundle = parseCharacterCard(bytes, filename || undefined);
 	const savedCard = await store.saveCharacter(bundle.card);
 	const savedLorebooks: Lorebook[] = [];
 	for (const book of bundle.lorebooks) {

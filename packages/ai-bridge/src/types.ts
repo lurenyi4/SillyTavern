@@ -22,6 +22,8 @@ export interface CacheOptions {
 	enabled?: boolean;
 	/** Minimum prefix tokens to trigger Gemini explicit `cachedContents` (default: 4096). */
 	explicitCacheMinTokens?: number;
+	/** Uncached Tier 1 token delta threshold before refreshing Gemini explicit `cachedContents` (default: 4096). */
+	explicitCacheRefreshDeltaTokens?: number;
 	/** TTL in seconds for explicit context caches (default: 3600). */
 	ttlSeconds?: number;
 	/** Refresh explicit cache TTL when remaining lifetime falls below this threshold in seconds (default: 300). */

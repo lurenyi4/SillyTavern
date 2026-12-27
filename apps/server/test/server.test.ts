@@ -363,4 +363,157 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 		const slashJson = (await slashRes.json()) as { slashResult: string };
 		expect(slashJson.slashResult).toBe("Hello from slash");
 	});
+
+	it("persists [GENERATE:BEFORE] EJS setvar across turns, forwards TavernHelper.injectPrompts to generateStream, and preserves swipe-scoped variables", async () => {
+		const observedPrompts: string[] = [];
+		const inspectServer = createServer({
+			port: 0,
+			host: "127.0.0.1",
+			dataDir: join(tmpDir, "ejs-inject-data"),
+			fauxProvider: new FauxProvider({
+				defaultChunkSize: 64,
+				responses: [
+					(req) => {
+						observedPrompts.push(req.compiledPrompt.fullCanonical);
+						return { content: `Observed turn ${observedPrompts.length}` };
+					},
+				],
+			}),
+		});
+		const { url } = await inspectServer.start();
+		try {
+			// Import a character with [InitialVariables] and [GENERATE:BEFORE] that increments turnCounter via setvar
+			const cardJson = {
+				spec: "chara_card_v3",
+				spec_version: "3.0",
+				data: {
+					name: "Chronos",
+					description: "Keeper of persistent state.",
+					personality: "Methodical",
+					scenario: "Clockwork chamber",
+					first_mes: "The gears begin to turn.",
+					system_prompt: "Stay in character as Chronos.",
+					character_book: {
+						name: "Chronos Book",
+						entries: [
+							{
+								id: 1,
+								keys: [],
+								comment: "[InitialVariables]",
+								content: "turnCounter: 0",
+								enabled: true,
+								constant: false,
+								insertion_order: 1,
+							},
+							{
+								id: 2,
+								keys: [],
+								comment: "[GENERATE:BEFORE]",
+								content: "<% const next = Number(getvar('turnCounter') || 0) + 1; setvar('turnCounter', next); %>",
+								enabled: true,
+								constant: false,
+								insertion_order: 2,
+							},
+						],
+					},
+					extensions: {},
+				},
+			};
+
+			const importRes = await fetch(`${url}/api/import`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", "X-Filename": "chronos.json" },
+				body: JSON.stringify(cardJson),
+			});
+			expect(importRes.status).toBe(201);
+			const imported = (await importRes.json()) as { id: string };
+
+			const createRes = await fetch(`${url}/api/chats`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ characterId: imported.id }),
+			});
+			expect(createRes.status).toBe(201);
+			const chat = (await createRes.json()) as { id: string };
+
+			// Turn 1: [GENERATE:BEFORE] increments turnCounter from 0 -> 1 and persists it
+			const t1Res = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ userInput: "First tick." }),
+			});
+			expect(t1Res.status).toBe(200);
+			await t1Res.text();
+
+			const varsAfterT1Res = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ __piStRpc: true, id: "v1", method: "getVariables", args: [{ type: "chat" }] }),
+			});
+			const varsAfterT1 = (await varsAfterT1Res.json()) as { result: Record<string, unknown> };
+			expect(varsAfterT1.result.turnCounter).toBe(1);
+
+			// Inject a prompt via TavernHelper.injectPrompts over /rpc
+			const injectRpcRes = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					__piStRpc: true,
+					id: "inj-1",
+					method: "injectPrompts",
+					args: [
+						[
+							{
+								id: "quest-banner",
+								role: "system",
+								content: "[ACTIVE QUEST: Recover the Brass Astrolabe]",
+								position: "in_chat",
+								depth: 0,
+							},
+						],
+					],
+				}),
+			});
+			expect(injectRpcRes.status).toBe(200);
+
+			// Also set message-scoped MVU stat_data via /rpc
+			const msgVarRpcRes = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					__piStRpc: true,
+					id: "mvu-1",
+					method: "insertOrAssignVariables",
+					args: [{ stat_data: { hp: 85, mana: 40 } }, { type: "message" }],
+				}),
+			});
+			expect(msgVarRpcRes.status).toBe(200);
+
+			// Turn 2: [GENERATE:BEFORE] should see turnCounter === 1 -> 2, and prompt should contain the RPC injection & MVU stat_data
+			const t2Res = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ userInput: "Second tick." }),
+			});
+			expect(t2Res.status).toBe(200);
+			const t2Events = parseSseStream(await t2Res.text());
+			const t2Done = t2Events.find((e) => e.event === "done")?.data;
+
+			const varsAfterT2Res = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ __piStRpc: true, id: "v2", method: "getVariables", args: [{ type: "chat" }] }),
+			});
+			const varsAfterT2 = (await varsAfterT2Res.json()) as { result: Record<string, unknown> };
+			expect(varsAfterT2.result.turnCounter).toBe(2);
+
+			expect(observedPrompts).toHaveLength(2);
+			expect(observedPrompts[1]).toContain("[ACTIVE QUEST: Recover the Brass Astrolabe]");
+			expect(observedPrompts[1]).toContain('\\"hp\\":85');
+			// Assistant message swipe snapshotted message-scoped MVU stat_data
+			expect(t2Done.message.swipes[0].variables?.stat_data).toEqual({ hp: 85, mana: 40 });
+		} finally {
+			await inspectServer.stop();
+		}
+	});
 });

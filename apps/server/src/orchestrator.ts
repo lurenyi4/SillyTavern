@@ -17,6 +17,7 @@ import {
 	type Preset,
 	type RegexScript,
 	type ScopedVariables,
+	type VariableMap,
 } from "@pi-sillytavern/core";
 import {
 	type ExtractedIframeBlock,
@@ -25,11 +26,17 @@ import {
 	type IframeRpcResponse,
 	InMemoryTavernHost,
 	PromptTemplatePlugin,
+	type SlashRunnerPromptInjection,
 	seedInitialVariables,
 	TavernHelper,
 	wrapIframeHtml,
 } from "@pi-sillytavern/plugin-compat";
-import { type CacheComparisonReport, type CompiledPrompt, PromptCacheAnalyzer } from "@pi-sillytavern/prompt-engine";
+import {
+	type CacheComparisonReport,
+	type CompiledPrompt,
+	type DynamicInjection,
+	PromptCacheAnalyzer,
+} from "@pi-sillytavern/prompt-engine";
 import { applyRegexScripts, evaluateCbs } from "@pi-sillytavern/risu-compat";
 import type { FileDataStore, ServerSettings } from "./store.ts";
 
@@ -126,6 +133,8 @@ export interface ChatOrchestratorOptions {
 
 interface ChatRuntimeState {
 	lastCompiled?: CompiledPrompt;
+	checkpointIndex: number;
+	dynamicInjections: SlashRunnerPromptInjection[];
 	diagnostics: CacheTurnDiagnostic[];
 }
 
@@ -211,7 +220,7 @@ export class ChatOrchestrator {
 	private getChatState(chatId: string): ChatRuntimeState {
 		let state = this.chatStates.get(chatId);
 		if (!state) {
-			state = { diagnostics: [] };
+			state = { checkpointIndex: 0, dynamicInjections: [], diagnostics: [] };
 			this.chatStates.set(chatId, state);
 		}
 		return state;
@@ -276,8 +285,21 @@ export class ChatOrchestrator {
 		const preset = activePresetId ? ((await this.store.getPreset(activePresetId)) ?? undefined) : undefined;
 		const lorebooks = await this.store.listLorebooks();
 		const regexScripts = await this.store.listRegexScripts();
+		let activeMessageVars: VariableMap = {};
+		const latestMsg = session.messages[session.messages.length - 1];
+		if (latestMsg) {
+			const activeSwipe =
+				latestMsg.swipes.length > 0 && latestMsg.swipeId >= 0 && latestMsg.swipeId < latestMsg.swipes.length
+					? latestMsg.swipes[latestMsg.swipeId]
+					: undefined;
+			const rawMsgVars = activeSwipe?.variables ?? latestMsg.variables;
+			if (rawMsgVars && typeof rawMsgVars === "object") {
+				activeMessageVars = structuredClone(rawMsgVars);
+			}
+		}
 		const variables = createScopedVariables({
 			chat: { ...session.variables },
+			message: activeMessageVars,
 		});
 
 		return { character, preset, lorebooks, regexScripts, variables };
@@ -419,6 +441,10 @@ export class ChatOrchestrator {
 			eventBus: this.eventBus,
 			userName: this.userName,
 		});
+		const chatState = this.getChatState(chatId);
+		if (chatState.dynamicInjections.length > 0) {
+			host.upsertPromptInjections(chatState.dynamicInjections);
+		}
 
 		const helper = new TavernHelper(host);
 		const rpcHost = new IframeRpcHost(helper);
@@ -457,6 +483,11 @@ export class ChatOrchestrator {
 		} else if (body.action === "delete") {
 			if (!body.messageId) throw new Error("delete action requires messageId");
 			await this.store.chatStore.deleteMessage(chatId, body.messageId);
+			const chatState = this.getChatState(chatId);
+			const remainingCount = session.messages.filter((m) => m.id !== body.messageId && !m.isHidden).length;
+			if (remainingCount < chatState.checkpointIndex) {
+				chatState.checkpointIndex = 0;
+			}
 		} else if (body.action === "swipe") {
 			if (!body.messageId) throw new Error("swipe action requires messageId");
 			const existing = session.messages.find((m) => m.id === body.messageId);
@@ -472,16 +503,35 @@ export class ChatOrchestrator {
 				swipeId: targetIndex,
 				content: activeSwipe.content,
 				reasoning: activeSwipe.reasoning,
+				variables: activeSwipe.variables ? structuredClone(activeSwipe.variables) : {},
 			});
 		} else if (body.action === "slash") {
 			if (!body.command) throw new Error("slash action requires command");
-			const { helper, host } = await this.createTavernRuntime(chatId);
-			const prevVarSnapshot = JSON.stringify(session.variables);
+			const { session: runtimeSession, helper, host } = await this.createTavernRuntime(chatId);
+			const prevVarSnapshot = JSON.stringify(runtimeSession.variables);
+			const prevMsgVarSnapshots = new Map<string, string>(
+				runtimeSession.messages.map((m) => [m.id, JSON.stringify(m.variables ?? {})]),
+			);
 			slashResult = await helper.triggerSlash(body.command);
+
+			const chatState = this.getChatState(chatId);
+			chatState.dynamicInjections = host.getPromptInjections();
 
 			const nextVars = host.getVariables().chat;
 			if (JSON.stringify(nextVars) !== prevVarSnapshot) {
 				await this.store.chatStore.patchVariables(chatId, nextVars, "chat");
+			}
+			for (const msg of runtimeSession.messages) {
+				const prevSnap = prevMsgVarSnapshots.get(msg.id);
+				const nextSnap = JSON.stringify(msg.variables ?? {});
+				if (prevSnap !== undefined && nextSnap !== prevSnap) {
+					const clonedMsgVars = structuredClone(msg.variables ?? {});
+					const updatedSwipes = msg.swipes.map((s, i) => (i === msg.swipeId ? { ...s, variables: clonedMsgVars } : s));
+					await this.store.chatStore.updateMessage(chatId, msg.id, {
+						variables: clonedMsgVars,
+						swipes: updatedSwipes,
+					});
+				}
 			}
 
 			if (slashResult.trim()) {
@@ -509,6 +559,9 @@ export class ChatOrchestrator {
 	async executeRpc(chatId: string, rpcPayload: unknown): Promise<IframeRpcResponse> {
 		const { session, host, rpcHost } = await this.createTavernRuntime(chatId);
 		const prevVarsJson = JSON.stringify(session.variables);
+		const prevMsgVarSnapshots = new Map<string, string>(
+			session.messages.map((m) => [m.id, JSON.stringify(m.variables ?? {})]),
+		);
 		const prevMsgCount = session.messages.length;
 
 		let captured: IframeRpcResponse | null = null;
@@ -528,7 +581,10 @@ export class ChatOrchestrator {
 			};
 		}
 
-		// Persist any chat variable or message mutations triggered by the iframe RPC
+		// Persist any prompt injection, chat/message variable, or message mutations triggered by the iframe RPC
+		const chatState = this.getChatState(chatId);
+		chatState.dynamicInjections = host.getPromptInjections();
+
 		const nextVars = host.getVariables().chat;
 		if (JSON.stringify(nextVars) !== prevVarsJson) {
 			await this.store.chatStore.patchVariables(chatId, nextVars, "chat");
@@ -536,6 +592,18 @@ export class ChatOrchestrator {
 		if (session.messages.length > prevMsgCount) {
 			for (let i = prevMsgCount; i < session.messages.length; i++) {
 				await this.store.chatStore.appendMessage(chatId, session.messages[i]);
+			}
+		}
+		for (const msg of session.messages) {
+			const prevSnap = prevMsgVarSnapshots.get(msg.id);
+			const nextSnap = JSON.stringify(msg.variables ?? {});
+			if (prevSnap !== undefined && nextSnap !== prevSnap) {
+				const clonedMsgVars = structuredClone(msg.variables ?? {});
+				const updatedSwipes = msg.swipes.map((s, i) => (i === msg.swipeId ? { ...s, variables: clonedMsgVars } : s));
+				await this.store.chatStore.updateMessage(chatId, msg.id, {
+					variables: clonedMsgVars,
+					swipes: updatedSwipes,
+				});
 			}
 		}
 
@@ -645,6 +713,20 @@ export class ChatOrchestrator {
 		const historyForCompile =
 			processedUserInput && session.messages.length > 0 ? session.messages.slice(0, -1) : session.messages;
 
+		const chatState = this.getChatState(chatId);
+		const visibleHistoryCount = historyForCompile.filter((m) => !m.isHidden).length;
+		if (visibleHistoryCount < chatState.checkpointIndex) {
+			chatState.checkpointIndex = 0;
+		}
+
+		const persistedDynamicInjections: DynamicInjection[] = chatState.dynamicInjections
+			.filter((inj) => inj.content.trim().length > 0)
+			.map((inj) => ({
+				role: inj.role,
+				content: inj.content,
+				source: `tavern-helper.inject.${inj.id}`,
+			}));
+
 		// 4. Compile 3-Tier Prompt via PromptTemplatePlugin
 		const templatePlugin = new PromptTemplatePlugin({
 			userName: this.userName,
@@ -653,6 +735,7 @@ export class ChatOrchestrator {
 			getLorebooks: () => ctx.lorebooks,
 		});
 
+		const prevChatVarsJson = JSON.stringify(ctx.variables.chat);
 		const compiled = await templatePlugin.compileWithTemplates({
 			character: cbsCharacter,
 			preset: ctx.preset,
@@ -660,8 +743,17 @@ export class ChatOrchestrator {
 			history: historyForCompile,
 			userInput: processedUserInput || undefined,
 			variables: ctx.variables,
+			dynamicInjections: persistedDynamicInjections.length > 0 ? persistedDynamicInjections : undefined,
 			postHistoryInstructions: ctx.preset?.postHistoryInstructions || cbsCharacter.postHistoryInstructions || undefined,
+			options: {
+				previousCheckpointIndex: chatState.checkpointIndex,
+			},
 		});
+
+		chatState.checkpointIndex = compiled.tier1.checkpointIndex;
+		if (JSON.stringify(ctx.variables.chat) !== prevChatVarsJson) {
+			await this.store.chatStore.patchVariables(chatId, ctx.variables.chat, "chat");
+		}
 
 		// Apply editprocess regex scripts to Tier 2 blocks only (preserving Tier 0/1 immutability)
 		if (ctx.regexScripts.length > 0) {
@@ -681,7 +773,6 @@ export class ChatOrchestrator {
 		compiled.warnings.push(...cbsWarnings);
 
 		// 5. Run PromptCacheAnalyzer against previous turn
-		const chatState = this.getChatState(chatId);
 		const cacheReport = chatState.lastCompiled ? this.analyzer.compare(chatState.lastCompiled, compiled) : undefined;
 		const combinedWarnings = cacheReport ? [...cacheReport.warnings] : [...compiled.warnings];
 
@@ -779,17 +870,21 @@ export class ChatOrchestrator {
 		});
 
 		const now = Date.now();
+		const swipeVariables =
+			Object.keys(ctx.variables.message).length > 0 ? structuredClone(ctx.variables.message) : undefined;
 		const assistantMsg: ChatMessage = {
 			id: randomUUID(),
 			role: "assistant",
 			name: cbsCharacter.name,
 			content: outputContent,
 			...(rawReasoning ? { reasoning: rawReasoning } : {}),
+			...(swipeVariables ? { variables: structuredClone(swipeVariables) } : {}),
 			swipes: [
 				{
 					id: randomUUID(),
 					content: outputContent,
 					...(rawReasoning ? { reasoning: rawReasoning } : {}),
+					...(swipeVariables ? { variables: structuredClone(swipeVariables) } : {}),
 					createdAt: now,
 				},
 			],

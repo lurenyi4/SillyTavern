@@ -6,7 +6,7 @@ import {
 	type Preset,
 } from "@pi-sillytavern/core";
 import { describe, expect, it } from "vitest";
-import { PromptCompiler } from "../src/index.ts";
+import { canonicalizeMessages, PromptCacheAnalyzer, PromptCompiler, sha256Hex } from "../src/index.ts";
 
 function makeCharacter(overrides?: Partial<CharacterCard>): CharacterCard {
 	return {
@@ -208,6 +208,93 @@ describe("PromptCompiler (3-Tier Cache-First)", () => {
 		expect(compacted.tier1.messages.length).toBeGreaterThanOrEqual(4);
 		expect(compacted.tier1.messages.length).toBeLessThan(longHistory.length);
 		expect(compacted.warnings.some((w) => w.includes("compacted at checkpoint index"))).toBe(true);
+	});
+
+	it("preserves sticky checkpointIndex and Tier 1 prefix across turns after compaction until active window exceeds maxContextTokens again", () => {
+		const character = makeCharacter();
+		const makeTurnMsg = (idx: number) =>
+			msg(`m-${idx}`, idx % 2 === 0 ? "user" : "assistant", `Turn ${idx}: ${"archive telemetry log ".repeat(14)}`);
+
+		const initialHistory: ChatMessage[] = Array.from({ length: 14 }, (_, i) => makeTurnMsg(i));
+
+		// Turn 1: crosses maxContextTokens -> compacts once down to ~70%
+		const turn1 = compiler.compile({
+			character,
+			history: initialHistory,
+			userInput: "Next update?",
+			options: {
+				maxContextTokens: 900,
+				compactToRatio: 0.65,
+				minPreservedTurns: 4,
+			},
+		});
+
+		expect(turn1.tier1.compacted).toBe(true);
+		expect(turn1.tier1.checkpointIndex).toBeGreaterThan(0);
+		const stickyCheckpoint = turn1.tier1.checkpointIndex;
+
+		// Turn 2: append 1 small message, pass previousCheckpointIndex -> stays below maxContextTokens, no re-eviction
+		const historyTurn2: ChatMessage[] = [...initialHistory, msg("m-14", "user", "Short follow-up question.")];
+		const turn2 = compiler.compile({
+			character,
+			history: historyTurn2,
+			userInput: "Still within budget?",
+			options: {
+				maxContextTokens: 900,
+				compactToRatio: 0.65,
+				minPreservedTurns: 4,
+				previousCheckpointIndex: stickyCheckpoint,
+			},
+		});
+
+		const analyzer = new PromptCacheAnalyzer();
+		expect(turn2.tier1.compacted).toBe(false);
+		expect(turn2.tier1.checkpointIndex).toBe(stickyCheckpoint);
+		// Exact Tier 1 prefix preserved byte-for-byte with identical prefix hash
+		expect(turn2.tier1.messages.slice(0, turn1.tier1.messages.length)).toEqual(turn1.tier1.messages);
+		expect(sha256Hex(canonicalizeMessages(turn2.tier1.messages.slice(0, turn1.tier1.messages.length)))).toBe(
+			turn1.tier1.historyHash,
+		);
+		expect(analyzer.compare(turn1, turn2).tier1PrefixPreserved).toBe(true);
+
+		// Turn 3: append another small assistant reply -> still preserves the exact same checkpointIndex
+		const historyTurn3: ChatMessage[] = [...historyTurn2, msg("m-15", "assistant", "Short reply.")];
+		const turn3 = compiler.compile({
+			character,
+			history: historyTurn3,
+			userInput: "Another quick question?",
+			options: {
+				maxContextTokens: 900,
+				compactToRatio: 0.65,
+				minPreservedTurns: 4,
+				previousCheckpointIndex: turn2.tier1.checkpointIndex,
+			},
+		});
+
+		expect(turn3.tier1.compacted).toBe(false);
+		expect(turn3.tier1.checkpointIndex).toBe(stickyCheckpoint);
+		expect(turn3.tier1.messages.slice(0, turn2.tier1.messages.length)).toEqual(turn2.tier1.messages);
+		expect(sha256Hex(canonicalizeMessages(turn3.tier1.messages.slice(0, turn2.tier1.messages.length)))).toBe(
+			turn2.tier1.historyHash,
+		);
+		expect(analyzer.compare(turn2, turn3).tier1PrefixPreserved).toBe(true);
+
+		// Turn 4: grow active window past maxContextTokens again -> advances checkpointIndex to a new sticky point
+		const historyTurn4: ChatMessage[] = [...historyTurn3, ...Array.from({ length: 8 }, (_, j) => makeTurnMsg(16 + j))];
+		const turn4 = compiler.compile({
+			character,
+			history: historyTurn4,
+			userInput: "Now exceed again.",
+			options: {
+				maxContextTokens: 900,
+				compactToRatio: 0.65,
+				minPreservedTurns: 4,
+				previousCheckpointIndex: turn3.tier1.checkpointIndex,
+			},
+		});
+
+		expect(turn4.tier1.compacted).toBe(true);
+		expect(turn4.tier1.checkpointIndex).toBeGreaterThan(stickyCheckpoint);
 	});
 
 	it("warns if volatile macros leak into Tier 0", () => {
