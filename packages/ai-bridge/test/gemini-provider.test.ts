@@ -176,4 +176,113 @@ describe("GeminiProvider", () => {
 		expect(params.config.cachedContent).toBeUndefined();
 		expect(params.config.systemInstruction).toBeDefined();
 	});
+
+	it("reuses a single explicit cachedContent across 3 growing Tier 1 turns and sends only uncached delta + Tier 2", async () => {
+		const nowMs = 2_000_000;
+		let cacheCounter = 0;
+		const createCache = vi.fn(async () => ({
+			name: `cachedContents/checkpoint-${++cacheCounter}`,
+			expireTime: new Date(nowMs + 3600_000).toISOString(),
+			usageMetadata: { totalTokenCount: 400 },
+		}));
+		const updateCache = vi.fn(async () => ({}));
+		const generateContentStream = vi.fn(async () =>
+			asAsyncIterable<GeminiStreamChunkLike>([
+				{
+					text: "Acknowledged.",
+					usageMetadata: {
+						promptTokenCount: 500,
+						cachedContentTokenCount: 400,
+						candidatesTokenCount: 5,
+					},
+				},
+			]),
+		);
+
+		const provider = new GeminiProvider({
+			client: {
+				models: { generateContentStream },
+				caches: { create: createCache, update: updateCache },
+			},
+			defaultExplicitCacheMinTokens: 50,
+			explicitCacheRefreshDeltaTokens: 500,
+			now: () => nowMs,
+		});
+
+		const character = makeCharacter();
+		const makeMsg = (id: string, role: "user" | "assistant", content: string) => ({
+			id,
+			role,
+			content,
+			swipes: [{ id: `${id}-s0`, content, createdAt: 1 }],
+			swipeId: 0,
+			createdAt: 1,
+		});
+
+		// Turn 1: initial Tier 1 history
+		const history1 = [makeMsg("m1", "user", "Turn 1 user question"), makeMsg("m2", "assistant", "Turn 1 model reply")];
+		const compiled1 = compiler.compile({ character, history: history1, userInput: "Turn 2 user question" });
+		const res1 = await provider.complete({ compiledPrompt: compiled1, model: "gemini-2.5-pro" });
+		expect(res1.explicitCacheUsed).toBe(true);
+		expect(createCache).toHaveBeenCalledTimes(1);
+
+		// Turn 2: Tier 1 grows by 2 messages (within refresh delta)
+		const history2 = [
+			...history1,
+			makeMsg("m3", "user", "Turn 2 user question"),
+			makeMsg("m4", "assistant", "Turn 2 model reply"),
+		];
+		const compiled2 = compiler.compile({ character, history: history2, userInput: "Turn 3 user question" });
+		const res2 = await provider.complete({ compiledPrompt: compiled2, model: "gemini-2.5-pro" });
+		expect(res2.explicitCacheUsed).toBe(true);
+		expect(res2.usage.cacheWriteTokens).toBe(0);
+		expect(createCache).toHaveBeenCalledTimes(1);
+
+		// Turn 3: Tier 1 grows by 2 more messages (still within refresh delta)
+		const history3 = [
+			...history2,
+			makeMsg("m5", "user", "Turn 3 user question"),
+			makeMsg("m6", "assistant", "Turn 3 model reply"),
+		];
+		const compiled3 = compiler.compile({ character, history: history3, userInput: "Turn 4 user question" });
+		const res3 = await provider.complete({ compiledPrompt: compiled3, model: "gemini-2.5-pro" });
+		expect(res3.explicitCacheUsed).toBe(true);
+		expect(res3.usage.cacheWriteTokens).toBe(0);
+		expect(createCache).toHaveBeenCalledTimes(1);
+
+		// Verify cachedContent handle reused on all 3 turns
+		const call1 = (generateContentStream.mock.calls[0] as unknown as [Record<string, any>])[0];
+		const call2 = (generateContentStream.mock.calls[1] as unknown as [Record<string, any>])[0];
+		const call3 = (generateContentStream.mock.calls[2] as unknown as [Record<string, any>])[0];
+		expect(call1.config.cachedContent).toBe("cachedContents/checkpoint-1");
+		expect(call2.config.cachedContent).toBe("cachedContents/checkpoint-1");
+		expect(call3.config.cachedContent).toBe("cachedContents/checkpoint-1");
+
+		// Verify Turn 2 and Turn 3 contents contain ONLY uncached delta turns + Tier 2 (NOT Turn 1 cached messages)
+		const call2Text = JSON.stringify(call2.contents);
+		expect(call2Text).not.toContain("Turn 1 user question");
+		expect(call2Text).not.toContain("Turn 1 model reply");
+		expect(call2Text).toContain("Turn 2 user question");
+		expect(call2Text).toContain("Turn 2 model reply");
+		expect(call2Text).toContain("Turn 3 user question");
+
+		const call3Text = JSON.stringify(call3.contents);
+		expect(call3Text).not.toContain("Turn 1 user question");
+		expect(call3Text).not.toContain("Turn 1 model reply");
+		expect(call3Text).toContain("Turn 2 user question");
+		expect(call3Text).toContain("Turn 3 model reply");
+		expect(call3Text).toContain("Turn 4 user question");
+
+		// Turn 4: exceeding explicitCacheRefreshDeltaTokens triggers a new checkpoint
+		const largeHistory = [
+			...history3,
+			makeMsg("m7", "user", "Large delta message ".repeat(120)),
+			makeMsg("m8", "assistant", "Large delta response ".repeat(120)),
+		];
+		const compiled4 = compiler.compile({ character, history: largeHistory, userInput: "Turn 5 user question" });
+		await provider.complete({ compiledPrompt: compiled4, model: "gemini-2.5-pro" });
+		expect(createCache).toHaveBeenCalledTimes(2);
+		const call4 = (generateContentStream.mock.calls[3] as unknown as [Record<string, any>])[0];
+		expect(call4.config.cachedContent).toBe("cachedContents/checkpoint-2");
+	});
 });

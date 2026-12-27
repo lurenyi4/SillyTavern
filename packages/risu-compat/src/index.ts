@@ -1,6 +1,6 @@
 export { crc32, crc32Parts } from "./binary/crc32.ts";
 export { decodeMsgpack, encodeMsgpack } from "./binary/msgpack.ts";
-export { isZipBuffer, readZip, writeZip, type ZipEntryInput } from "./binary/zip.ts";
+export { findZipStartOffset, hasZipEocd, isZipBuffer, readZip, writeZip, type ZipEntryInput } from "./binary/zip.ts";
 export {
 	type CharacterCardSourceFormat,
 	isPngBuffer,

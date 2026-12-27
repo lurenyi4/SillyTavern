@@ -641,17 +641,21 @@ export class PromptTemplatePlugin {
 
 	private collectAllLorebooks(character?: CharacterCard, external?: Lorebook[]): Lorebook[] {
 		const list: Lorebook[] = [];
-		const seen = new Set<Lorebook>();
-		if (character?.characterBook && !seen.has(character.characterBook)) {
-			seen.add(character.characterBook);
-			list.push(character.characterBook);
+		const seenRefs = new Set<Lorebook>();
+		const seenIds = new Set<string>();
+		const add = (book: Lorebook) => {
+			if (seenRefs.has(book)) return;
+			if (book.id && seenIds.has(book.id)) return;
+			seenRefs.add(book);
+			if (book.id) seenIds.add(book.id);
+			list.push(book);
+		};
+		if (character?.characterBook) {
+			add(character.characterBook);
 		}
 		if (external) {
 			for (const book of external) {
-				if (!seen.has(book)) {
-					seen.add(book);
-					list.push(book);
-				}
+				add(book);
 			}
 		}
 		return list;

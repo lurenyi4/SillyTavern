@@ -297,8 +297,13 @@ export class PromptCompiler {
 		};
 
 		// ==================== TIER 1: APPEND-ONLY STABLE HISTORY ====================
-		let tier1Messages = historyPromptMessages;
-		let checkpointIndex = 0;
+		const rawPreviousCheckpoint = options.previousCheckpointIndex ?? 0;
+		const clampedPreviousCheckpoint = Number.isFinite(rawPreviousCheckpoint)
+			? Math.max(0, Math.min(historyPromptMessages.length, Math.floor(rawPreviousCheckpoint)))
+			: 0;
+
+		let checkpointIndex = clampedPreviousCheckpoint;
+		let tier1Messages = checkpointIndex > 0 ? historyPromptMessages.slice(checkpointIndex) : historyPromptMessages;
 		let compacted = false;
 		const warnings: string[] = detectStaticLeaks(tier0Blocks);
 
@@ -328,7 +333,7 @@ export class PromptCompiler {
 				}
 
 				if (keepFrom > 0) {
-					checkpointIndex = keepFrom;
+					checkpointIndex = clampedPreviousCheckpoint + keepFrom;
 					tier1Messages = tier1Messages.slice(keepFrom);
 					tier1Tokens = estimateMessagesTokens(tier1Messages, tokenEstimator);
 					compacted = true;

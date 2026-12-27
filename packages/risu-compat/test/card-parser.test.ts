@@ -2,6 +2,7 @@ import { deflateSync } from "node:zlib";
 import {
 	crc32Parts,
 	encodeRisum,
+	hasZipEocd,
 	isPngBuffer,
 	parseCharacterCard,
 	writeCharacterCardPng,
@@ -300,5 +301,72 @@ describe("Character Card parser & PNG writer", () => {
 		expect(bundle.format).toBe("json-v1");
 		expect(bundle.card.name).toBe("Classic Bot");
 		expect(bundle.card.spec).toBe("chara_card_v2");
+	});
+
+	it("parses JPEG polyglot .charx archives and preserves leading JPEG bytes as avatar when no icon asset exists", () => {
+		const fakeJpegHeader = new Uint8Array([
+			0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+			0x00, 0xff, 0xd9,
+		]);
+		const cardJson = {
+			spec: "chara_card_v3",
+			spec_version: "3.0",
+			data: {
+				name: "Polyglot Knight",
+				description: "Stored inside a JPEG+ZIP polyglot.",
+				personality: "Resilient",
+				scenario: "Borderlands",
+				first_mes: "Greetings!",
+				extensions: {},
+			},
+		};
+		const zipBytes = writeZip([
+			{ name: "card.json", data: new TextEncoder().encode(JSON.stringify(cardJson)) },
+			{ name: "assets/banner.txt", data: new TextEncoder().encode("banner-payload") },
+		]);
+
+		const polyglot = new Uint8Array(fakeJpegHeader.length + zipBytes.length);
+		polyglot.set(fakeJpegHeader, 0);
+		polyglot.set(zipBytes, fakeJpegHeader.length);
+
+		expect(hasZipEocd(polyglot)).toBe(true);
+		// Parse without passing a .charx filename to prove magic + EOCD auto-detection works
+		const bundle = parseCharacterCard(polyglot);
+		expect(bundle.format).toBe("charx");
+		expect(bundle.card.name).toBe("Polyglot Knight");
+		expect(bundle.assets.get("assets/banner.txt")).toEqual(new TextEncoder().encode("banner-payload"));
+		expect(bundle.avatar).toEqual(fakeJpegHeader);
+	});
+
+	it("extracts RisuAI PNG chara-ext-asset_: and chara-ext-asset_ chunks into bundle.assets", () => {
+		const v3Payload = Buffer.from(
+			JSON.stringify({
+				spec: "chara_card_v3",
+				spec_version: "3.0",
+				data: {
+					name: "Asset Mage",
+					description: "Carries embedded PNG extension assets.",
+					personality: "Resourceful",
+					scenario: "Atelier",
+					first_mes: "Behold!",
+					extensions: {},
+				},
+			}),
+			"utf-8",
+		).toString("base64");
+
+		const spriteBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+		const voiceBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 9, 8, 7]);
+		const pngWithAssets = createSyntheticPng([
+			makeTextChunk("ccv3", v3Payload),
+			makeTextChunk("chara-ext-asset_:0", Buffer.from(spriteBytes).toString("base64")),
+			makeCompressedITXtChunk("chara-ext-asset_voice_intro", Buffer.from(voiceBytes).toString("base64")),
+		]);
+
+		const bundle = parseCharacterCard(pngWithAssets);
+		expect(bundle.format).toBe("png-v3");
+		expect(bundle.card.name).toBe("Asset Mage");
+		expect(bundle.assets.get("__asset:0")).toEqual(spriteBytes);
+		expect(bundle.assets.get("__asset:voice_intro")).toEqual(voiceBytes);
 	});
 });
