@@ -33,6 +33,7 @@ import {
 	type TemplatePromptInjection,
 } from "./ejs-engine.ts";
 import { cloneDeep, isPlainObject } from "./lodash-lite.ts";
+import { expandVariableMacros } from "./variable-macros.ts";
 
 export type SpecialEntryKind =
 	| { kind: "initial_variables" }
@@ -227,9 +228,13 @@ async function evaluateEntryOrBlock(
 	}
 
 	const ejsResult = await evaluateEjs(decorators.cleanContent, evalCtx);
-	const { directives, contentWithoutDirectives } = parseInjectDirectives(ejsResult.output);
+	const varMacroResult = evalCtx.variables
+		? expandVariableMacros(ejsResult.output, evalCtx.variables)
+		: { text: ejsResult.output, accessedScopes: [], usedMutableScope: false };
+	const { directives, contentWithoutDirectives } = parseInjectDirectives(varMacroResult.text);
 
-	const usedDynamicFeatures = ejsResult.usedDynamicFeatures || conditionUsedDynamic || directives.length > 0;
+	const usedDynamicFeatures =
+		ejsResult.usedDynamicFeatures || conditionUsedDynamic || directives.length > 0 || varMacroResult.usedMutableScope;
 
 	let tier: PromptTier = defaultTier;
 	if (decorators.cacheTier !== undefined) {
@@ -376,6 +381,7 @@ export class PromptTemplatePlugin {
 			character: input.character,
 			lorebooks: allLorebooks,
 			userName: this.options.userName,
+			messages: input.history,
 			injections,
 			timeoutMs: this.options.timeoutMs,
 			globals: {
@@ -609,11 +615,12 @@ export class PromptTemplatePlugin {
 			}
 		}
 
-		// Evaluate EJS inside the message itself if present
+		// Evaluate EJS and MVU variable macros inside the message itself if present
 		if (containsEjsTags(current)) {
 			const res = await evaluateEjs(current, { ...evalCtx, globals: { message: current } });
 			current = res.output;
 		}
+		current = expandVariableMacros(current, variables).text;
 
 		const renderAfterHooks = this.collectRenderHooks(allLorebooks, context.preset?.promptBlocks, "after");
 		for (const hook of renderAfterHooks) {

@@ -167,4 +167,88 @@ describe("TriggerEngine (RisuAI Trigger V1 + V2/Lua)", () => {
 		expect(bundle.triggerScripts).toHaveLength(2);
 		expect(bundle.triggerScripts.map((t) => t.comment)).toEqual(["Card Lua", "Module Lua"]);
 	});
+
+	it("executes non-Lua Trigger V2 visual nodes (v2SetVar, v2If/v2IfAdvanced, v2Else, v2ModifyChat, v2AddChat, v2DeleteChat, v2RunTrigger, v2ConsoleLog, v2StopPromptSending)", async () => {
+		const host = new InMemoryTriggerHost({
+			name: "Lyra",
+			chatVars: { score: "10" },
+			chat: [
+				{ role: "char", data: "Opening line" },
+				{ role: "user", data: "Hello" },
+			],
+		});
+
+		const scripts: TriggerScript[] = [
+			{
+				comment: "V2 Visual Main",
+				type: "input",
+				conditions: [],
+				effect: [
+					{ type: "v2Header", indent: 0 },
+					{ type: "v2SetVar", indent: 0, destination: "score", operator: "+=", valueType: "value", value: "5" },
+					{
+						type: "v2IfAdvanced",
+						indent: 0,
+						source: "score",
+						sourceType: "var",
+						condition: ">=",
+						target: "15",
+						targetType: "value",
+					},
+					{ type: "v2ConsoleLog", indent: 1, source: "High score: {{getvar::score}}", sourceType: "value" },
+					{ type: "v2AddChat", indent: 1, role: "char", value: "Bonus unlocked!" },
+					{ type: "v2ModifyChat", indent: 1, index: "0", value: "Updated opening" },
+					{ type: "v2RunTrigger", indent: 1, target: "SubTrigger" },
+					{ type: "v2Else", indent: 0 },
+					{ type: "v2SetVar", indent: 1, destination: "wrongBranch", operator: "=", value: "1" },
+					{ type: "v2EndIndent", indent: 0 },
+					{ type: "v2DeleteChat", indent: 0, index: "1" },
+					{ type: "v2StopPromptSending", indent: 0 },
+					{ type: "v2SetVar", indent: 0, destination: "afterStop", operator: "=", value: "1" },
+				],
+			},
+			{
+				comment: "SubTrigger",
+				type: "manual",
+				conditions: [],
+				effect: [{ type: "v2SetVar", destination: "subRan", operator: "=", value: "yes" }],
+			},
+		];
+
+		const engine = new TriggerEngine();
+		const res = await engine.runTriggers("input", scripts, host);
+
+		expect(host.getChatVar("score")).toBe("15");
+		expect(host.getChatVar("subRan")).toBe("yes");
+		expect(host.getChatVar("wrongBranch")).toBe("");
+		expect(host.getChatVar("afterStop")).toBe("");
+		expect(res.logs).toEqual(["High score: 15"]);
+		expect(res.stopped).toBe(true);
+		expect(host.getFullChat().map((m) => m.data)).toEqual(["Updated opening", "Bonus unlocked!"]);
+	});
+
+	it("executes Trigger V2 v2Loop and enforces safety iteration cap against infinite loops", async () => {
+		const host = new InMemoryTriggerHost({ chatVars: { count: "0", inf: "0" } });
+		const scripts: TriggerScript[] = [
+			{
+				comment: "Loop Test",
+				type: "manual",
+				conditions: [],
+				effect: [
+					{ type: "v2Loop", indent: 0, value: "4" },
+					{ type: "v2SetVar", indent: 1, destination: "count", operator: "+=", value: "1" },
+					{ type: "v2EndIndent", indent: 0 },
+					{ type: "v2Loop", indent: 0 },
+					{ type: "v2SetVar", indent: 1, destination: "inf", operator: "+=", value: "1" },
+					{ type: "v2EndIndent", indent: 0 },
+				],
+			},
+		];
+
+		const engine = new TriggerEngine({ maxLoopIterations: 25 });
+		const res = await engine.runTriggers("manual", scripts, host);
+		expect(host.getChatVar("count")).toBe("4");
+		expect(host.getChatVar("inf")).toBe("25");
+		expect(res.warnings.some((w) => w.includes("safety iteration cap"))).toBe(true);
+	});
 });

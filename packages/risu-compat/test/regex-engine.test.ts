@@ -1,5 +1,6 @@
 import {
 	applyRegexScripts,
+	applyRegexScriptsWithMetadata,
 	normalizeRegexScripts,
 	normalizeRisuScript,
 	normalizeSillyTavernRegexScript,
@@ -87,5 +88,65 @@ describe("Regex / Edit Script Engine", () => {
 			ableFlag: true,
 		});
 		expect(applyRegexScripts("safe text", [bad], { stage: "editoutput" })).toBe("safe text");
+	});
+
+	it("supports edittrans stage and RisuAI directives (<cbs>, <no_end_nl>, @@move_top, @@move_bottom, @@emo, @@inject)", () => {
+		const scripts = normalizeRegexScripts([
+			{
+				comment: "Translation stage",
+				in: "hello",
+				out: "hola",
+				type: "edittrans",
+				flag: "gi",
+				ableFlag: true,
+			},
+			{
+				comment: "CBS and no_end_nl",
+				in: "GREET",
+				out: "<cbs><no_end_nl>Hi {{char}}\n\n",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			},
+			{
+				comment: "Move top",
+				in: "\\[TOP:(.*?)\\]",
+				out: "@@move_top[HEADER:$1]",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			},
+			{
+				comment: "Move bottom",
+				in: "\\[BOT:(.*?)\\]",
+				out: "@@move_bottom[FOOTER:$1]",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			},
+			{
+				comment: "Emotion and inject",
+				in: "\\[MOOD:(\\w+)\\]",
+				out: "@@emo $1\n@@inject Keep tone $1\n",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			},
+		]);
+
+		// edittrans only runs on translation stage
+		expect(applyRegexScripts("Hello world", scripts, { stage: "edittrans" })).toBe("hola world");
+		expect(applyRegexScripts("Hello world", scripts, { stage: "editoutput" })).toBe("Hello world");
+
+		// Directives + side effects
+		const res = applyRegexScriptsWithMetadata("GREET middle [TOP:Title] [BOT:End] [MOOD:happy]", scripts, {
+			stage: "editoutput",
+			cbsContext: { char: "Lyra" },
+		});
+		expect(res.text.startsWith("[HEADER:Title]")).toBe(true);
+		expect(res.text).toContain("Hi Lyra");
+		expect(res.text.trimEnd().endsWith("[FOOTER:End]")).toBe(true);
+		expect(res.emotions).toEqual(["happy"]);
+		expect(res.injections).toEqual(["Keep tone happy"]);
 	});
 });

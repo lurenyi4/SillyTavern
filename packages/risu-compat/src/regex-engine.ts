@@ -8,7 +8,7 @@ export interface RisuCustomScript {
 	comment?: string;
 	in: string;
 	out: string;
-	type: "editinput" | "editoutput" | "editprocess" | "editdisplay" | string;
+	type: "editinput" | "editoutput" | "editprocess" | "editdisplay" | "edittrans" | string;
 	flag?: string;
 	ableFlag?: boolean;
 }
@@ -32,7 +32,18 @@ export interface RawSillyTavernRegexScript {
 	maxDepth?: number | null;
 }
 
-export type RegexStage = "editinput" | "editoutput" | "editprocess" | "editdisplay";
+export type RegexStage = "editinput" | "editoutput" | "editprocess" | "editdisplay" | "edittrans";
+
+export interface RegexSideEffects {
+	emotions: string[];
+	injections: string[];
+}
+
+export interface ApplyRegexWithMetadataResult {
+	text: string;
+	emotions: string[];
+	injections: string[];
+}
 
 export interface ApplyRegexOptions {
 	/** RisuAI-style stage OR SillyTavern placement. */
@@ -48,6 +59,8 @@ export interface ApplyRegexOptions {
 	depth?: number;
 	/** Optional CBS context for macro substitution in replacement strings (and findRegex when substituteRegex > 0). */
 	cbsContext?: CbsContext;
+	/** Optional collector for RisuAI `@@emo <name>` and `@@inject <text>` side-effect directives. */
+	sideEffects?: RegexSideEffects;
 }
 
 function mapSillyTavernPlacementCode(value: number | string): RegexPlacement | null {
@@ -58,6 +71,7 @@ function mapSillyTavernPlacementCode(value: number | string): RegexPlacement | n
 			case "slash_command":
 			case "world_info":
 			case "prompt":
+			case "translation":
 				return value;
 			default:
 				return null;
@@ -118,6 +132,9 @@ export function normalizeRisuScript(script: RisuCustomScript, index = 0): RegexS
 		case "editdisplay":
 			placement = ["ai_output"];
 			markdownOnly = true;
+			break;
+		case "edittrans":
+			placement = ["translation"];
 			break;
 		default:
 			placement = ["ai_output"];
@@ -243,6 +260,12 @@ function resolveFilterContext(options: ApplyRegexOptions): {
 					isMarkdown: options.isMarkdown ?? true,
 					isPrompt: options.isPrompt ?? false,
 				};
+			case "edittrans":
+				return {
+					placement: options.placement ?? "translation",
+					isMarkdown: options.isMarkdown ?? false,
+					isPrompt: options.isPrompt ?? false,
+				};
 		}
 	}
 
@@ -292,9 +315,77 @@ function applyTrimStrings(value: string, trimStrings: readonly string[]): string
 	return result;
 }
 
+interface ParsedReplacementDirectives {
+	template: string;
+	forceCbs: boolean;
+	noEndNl: boolean;
+	moveTop: boolean;
+	moveBottom: boolean;
+}
+
+const CBS_DIRECTIVE_RE = /<cbs>/gi;
+const NO_END_NL_DIRECTIVE_RE = /<no_end_nl>/gi;
+const MOVE_TOP_DIRECTIVE_RE = /(?:^|\r?\n)?@@move_top[ \t]*(?:\r?\n)?/gi;
+const MOVE_BOTTOM_DIRECTIVE_RE = /(?:^|\r?\n)?@@move_bottom[ \t]*(?:\r?\n)?/gi;
+const EMO_DIRECTIVE_RE = /(?:^|(?<=\n))[ \t]*@@emo[ \t]+([^\r\n]+?)[ \t]*(?:\r?\n|$)|@@emo[ \t]+([^\s]+)/gi;
+const INJECT_DIRECTIVE_RE = /(?:^|(?<=\n))[ \t]*@@inject[ \t]+([^\r\n]+?)[ \t]*(?:\r?\n|$)|@@inject[ \t]+([^\r\n]+)/gi;
+
+function parseReplacementDirectives(rawReplace: string): ParsedReplacementDirectives {
+	let template = rawReplace;
+	const forceCbs = CBS_DIRECTIVE_RE.test(template);
+	CBS_DIRECTIVE_RE.lastIndex = 0;
+	if (forceCbs) {
+		template = template.replace(CBS_DIRECTIVE_RE, "");
+	}
+
+	const noEndNl = NO_END_NL_DIRECTIVE_RE.test(template);
+	NO_END_NL_DIRECTIVE_RE.lastIndex = 0;
+	if (noEndNl) {
+		template = template.replace(NO_END_NL_DIRECTIVE_RE, "");
+	}
+
+	const moveTop = MOVE_TOP_DIRECTIVE_RE.test(template);
+	MOVE_TOP_DIRECTIVE_RE.lastIndex = 0;
+	if (moveTop) {
+		template = template.replace(MOVE_TOP_DIRECTIVE_RE, "");
+	}
+
+	const moveBottom = MOVE_BOTTOM_DIRECTIVE_RE.test(template);
+	MOVE_BOTTOM_DIRECTIVE_RE.lastIndex = 0;
+	if (moveBottom) {
+		template = template.replace(MOVE_BOTTOM_DIRECTIVE_RE, "");
+	}
+
+	return { template, forceCbs, noEndNl, moveTop, moveBottom };
+}
+
+function extractSideEffectDirectives(value: string, sideEffects?: RegexSideEffects): string {
+	let out = value;
+	if (out.includes("@@emo")) {
+		out = out.replace(EMO_DIRECTIVE_RE, (_match, lineName?: string, inlineName?: string) => {
+			const emo = (lineName ?? inlineName ?? "").trim();
+			if (emo && sideEffects) {
+				sideEffects.emotions.push(emo);
+			}
+			return "";
+		});
+	}
+	if (out.includes("@@inject")) {
+		out = out.replace(INJECT_DIRECTIVE_RE, (_match, lineText?: string, inlineText?: string) => {
+			const inj = (lineText ?? inlineText ?? "").trim();
+			if (inj && sideEffects) {
+				sideEffects.injections.push(inj);
+			}
+			return "";
+		});
+	}
+	return out;
+}
+
 /**
  * Safely applies a sequence of normalized `RegexScript`s to `text`, with stage/placement filtering,
- * depth bounds, `substituteRegex`, `trimStrings`, `{{match}}`, and CBS macro substitution.
+ * depth bounds, `substituteRegex`, `trimStrings`, `{{match}}`, CBS macro substitution, and RisuAI
+ * replacement directives (`<cbs>`, `<no_end_nl>`, `@@move_top`, `@@move_bottom`, `@@emo`, `@@inject`).
  */
 export function applyRegexScripts(
 	text: string,
@@ -326,11 +417,15 @@ export function applyRegexScripts(
 		const regex = compileRegex(patternSource);
 		if (!regex) continue;
 
+		const directives = parseReplacementDirectives(script.replaceString);
+		const movedTopChunks: string[] = [];
+		const movedBottomChunks: string[] = [];
+
 		try {
 			current = current.replace(regex, (fullMatch, ...captureArgs: unknown[]) => {
 				// Last two args of String.prototype.replace callback are offset & input (and optional groups object)
 				const trimmedMatch = applyTrimStrings(fullMatch, script.trimStrings);
-				let replacement = script.replaceString.replace(/\{\{match\}\}/gi, trimmedMatch);
+				let replacement = directives.template.replace(/\{\{match\}\}/gi, trimmedMatch);
 
 				// Support standard $&, $1..$9 capture group references before CBS evaluation
 				const stringCaptures: string[] = [];
@@ -347,15 +442,56 @@ export function applyRegexScripts(
 					return token;
 				});
 
-				if (options.cbsContext && replacement.includes("{{")) {
-					replacement = evaluateCbs(replacement, options.cbsContext).text;
+				if ((directives.forceCbs || options.cbsContext) && replacement.includes("{{")) {
+					replacement = evaluateCbs(replacement, options.cbsContext ?? {}).text;
 				}
+
+				replacement = extractSideEffectDirectives(replacement, options.sideEffects);
+
+				if (directives.noEndNl) {
+					replacement = replacement.replace(/\r?\n$/, "");
+				}
+
+				if (directives.moveTop) {
+					if (replacement) movedTopChunks.push(replacement);
+					return "";
+				}
+				if (directives.moveBottom) {
+					if (replacement) movedBottomChunks.push(replacement);
+					return "";
+				}
+
 				return replacement;
 			});
+
+			if (movedTopChunks.length > 0) {
+				current = `${movedTopChunks.join("\n")}${current ? `\n${current}` : ""}`;
+			}
+			if (movedBottomChunks.length > 0) {
+				current = `${current}${current ? "\n" : ""}${movedBottomChunks.join("\n")}`;
+			}
 		} catch {
 			// Never fail the pipeline on runtime regex issues
 		}
 	}
 
 	return current;
+}
+
+/**
+ * Applies `RegexScript`s and returns both the transformed text and collected RisuAI
+ * side-effect directives (`@@emo`, `@@inject`).
+ */
+export function applyRegexScriptsWithMetadata(
+	text: string,
+	scripts: readonly RegexScript[],
+	options: Omit<ApplyRegexOptions, "sideEffects"> = {},
+): ApplyRegexWithMetadataResult {
+	const sideEffects: RegexSideEffects = { emotions: [], injections: [] };
+	const resultText = applyRegexScripts(text, scripts, { ...options, sideEffects });
+	return {
+		text: resultText,
+		emotions: sideEffects.emotions,
+		injections: sideEffects.injections,
+	};
 }

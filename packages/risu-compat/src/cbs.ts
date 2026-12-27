@@ -27,6 +27,14 @@ export interface CbsContext {
 	seed?: string;
 	/** Optional fixed Date used for {{date}}, {{time}}, {{isodate}}, {{isotime}}. */
 	now?: Date;
+	/** Optional current message index for {{chat_index}}. */
+	chatIndex?: number;
+	/** Optional first message / greeting index for {{first_msg_index}}. */
+	firstMsgIndex?: number;
+	/** Optional named position payloads for {{position::<name>}}. */
+	positions?: Record<string, string>;
+	/** Optional asset resolver for {{asset::<name>}}, {{img::<name>}}, {{raw::<name>}}. */
+	resolveAsset?: (name: string) => string | undefined;
 	/**
 	 * Cache-safety mode for Tier 0 / Tier 1 prompt compilation.
 	 * When true:
@@ -141,12 +149,54 @@ function findMatchingClose(input: string, openPos: number): number {
 interface IfBlockMatch {
 	trueBranch: string;
 	falseBranch: string;
-	endIndex: number; // index right after closing {{/if}}
+	endIndex: number; // index right after closing {{/if}} or {{/when}}
+}
+
+interface EachBlockMatch {
+	body: string;
+	endIndex: number; // index right after closing {{/each}}
+}
+
+function escapeHtmlAttr(value: string): string {
+	return value
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/"/g, "&quot;")
+		.replace(/'/g, "&#39;");
+}
+
+function isConditionalOpenTag(lower: string): boolean {
+	return (
+		lower === "#if" ||
+		lower.startsWith("#if ") ||
+		lower.startsWith("#if\t") ||
+		lower.startsWith("#if\n") ||
+		lower === "#if_pure" ||
+		lower.startsWith("#if_pure ") ||
+		lower.startsWith("#if_pure\t") ||
+		lower.startsWith("#if_pure\n") ||
+		lower === "#when" ||
+		lower.startsWith("#when ") ||
+		lower.startsWith("#when\t") ||
+		lower.startsWith("#when\n") ||
+		lower.startsWith("#when::")
+	);
+}
+
+function isEachOpenTag(lower: string): boolean {
+	return (
+		lower === "#each" ||
+		lower.startsWith("#each ") ||
+		lower.startsWith("#each\t") ||
+		lower.startsWith("#each\n") ||
+		lower.startsWith("#each::")
+	);
 }
 
 /**
- * Scans forward from `startPos` (right after `{{#if ...}}`) to find the matching `{{/if}}`
- * and optional top-level `{{:else}}` / `{{else}}`.
+ * Scans forward from `startPos` (right after `{{#if ...}}` or `{{#when ...}}`) to find the matching
+ * `{{/if}}` / `{{/when}}` / `{{/}}` and optional top-level `{{:else}}` / `{{else}}`.
  */
 function findMatchingIfEnd(input: string, startPos: number): IfBlockMatch | null {
 	let nesting = 0;
@@ -161,18 +211,9 @@ function findMatchingIfEnd(input: string, startPos: number): IfBlockMatch | null
 			const rawInner = input.slice(i + 2, closeIdx).trim();
 			const lower = rawInner.toLowerCase();
 
-			if (
-				lower.startsWith("#if ") ||
-				lower.startsWith("#if\t") ||
-				lower.startsWith("#if\n") ||
-				lower.startsWith("#if_pure ") ||
-				lower.startsWith("#if_pure\t") ||
-				lower.startsWith("#if_pure\n") ||
-				lower === "#if" ||
-				lower === "#if_pure"
-			) {
+			if (isConditionalOpenTag(lower) || isEachOpenTag(lower)) {
 				nesting++;
-			} else if (lower === "/if" || lower === "/if_pure" || lower === "/") {
+			} else if (lower === "/if" || lower === "/if_pure" || lower === "/when" || lower === "/each" || lower === "/") {
 				if (nesting === 0) {
 					if (elseStart !== -1) {
 						return {
@@ -202,11 +243,370 @@ function findMatchingIfEnd(input: string, startPos: number): IfBlockMatch | null
 	return null;
 }
 
+/**
+ * Scans forward from `startPos` (right after `{{#each ...}}`) to find the matching `{{/each}}` or `{{/}}`.
+ */
+function findMatchingEachEnd(input: string, startPos: number): EachBlockMatch | null {
+	let nesting = 0;
+	let i = startPos;
+
+	while (i < input.length - 1) {
+		if (input[i] === "{" && input[i + 1] === "{") {
+			const closeIdx = findMatchingClose(input, i);
+			if (closeIdx === -1) return null;
+			const rawInner = input.slice(i + 2, closeIdx).trim();
+			const lower = rawInner.toLowerCase();
+
+			if (isEachOpenTag(lower) || isConditionalOpenTag(lower)) {
+				nesting++;
+			} else if (lower === "/each" || lower === "/if" || lower === "/if_pure" || lower === "/when" || lower === "/") {
+				if (nesting === 0) {
+					return {
+						body: input.slice(startPos, i),
+						endIndex: closeIdx + 2,
+					};
+				}
+				nesting--;
+			}
+
+			i = closeIdx + 2;
+			continue;
+		}
+		i++;
+	}
+
+	return null;
+}
+
+/**
+ * Splits `#each <arrayExpr> [as] [itemVar]` while respecting nested `{{...}}` inside `<arrayExpr>`.
+ */
+function parseEachHeader(rawRest: string): { arrayExpr: string; itemVar?: string } {
+	const trimmed = rawRest.trim();
+	if (!trimmed) return { arrayExpr: "" };
+
+	// Support `{{#each::arr::itemVar}}` style as well as `{{#each arr itemVar}}`
+	if (trimmed.startsWith("::")) {
+		const parts = splitTopLevelArgs(trimmed.slice(2));
+		const arrayExpr = (parts[0] ?? "").trim();
+		const itemVar = parts[1]?.trim() || undefined;
+		return { arrayExpr, itemVar };
+	}
+
+	const tokens: string[] = [];
+	let depth = 0;
+	let current = "";
+	let i = 0;
+	while (i < trimmed.length) {
+		if (trimmed[i] === "{" && trimmed[i + 1] === "{") {
+			depth++;
+			current += "{{";
+			i += 2;
+			continue;
+		}
+		if (trimmed[i] === "}" && trimmed[i + 1] === "}") {
+			if (depth > 0) depth--;
+			current += "}}";
+			i += 2;
+			continue;
+		}
+		if (depth === 0 && /\s/.test(trimmed[i])) {
+			if (current) {
+				tokens.push(current);
+				current = "";
+			}
+			i++;
+			continue;
+		}
+		current += trimmed[i++];
+	}
+	if (current) tokens.push(current);
+
+	if (tokens.length === 1) {
+		return { arrayExpr: tokens[0] };
+	}
+	if (tokens.length >= 3 && tokens[tokens.length - 2].toLowerCase() === "as") {
+		return {
+			arrayExpr: tokens.slice(0, -2).join(" "),
+			itemVar: tokens[tokens.length - 1],
+		};
+	}
+	return {
+		arrayExpr: tokens.slice(0, -1).join(" "),
+		itemVar: tokens[tokens.length - 1],
+	};
+}
+
+function parseCbsArray(raw: string): unknown[] {
+	const trimmed = raw.trim();
+	if (!trimmed) return [];
+	if (trimmed.startsWith("[")) {
+		try {
+			const parsed = JSON.parse(trimmed) as unknown;
+			if (Array.isArray(parsed)) return parsed;
+		} catch {
+			// Fallback below
+		}
+	}
+	if (trimmed.includes("::")) {
+		return trimmed.split("::");
+	}
+	if (trimmed.includes(",")) {
+		return trimmed.split(",").map((s) => s.trim());
+	}
+	return [trimmed];
+}
+
+function parseCbsDict(raw: string): Record<string, unknown> {
+	const trimmed = raw.trim();
+	if (!trimmed) return {};
+	if (trimmed.startsWith("{")) {
+		try {
+			const parsed = JSON.parse(trimmed) as unknown;
+			if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+				return parsed as Record<string, unknown>;
+			}
+		} catch {
+			// Fallback below
+		}
+	}
+	return {};
+}
+
+function stringifyCbsValue(val: unknown): string {
+	if (val === undefined || val === null) return "";
+	if (typeof val === "string") return val;
+	if (typeof val === "number" || typeof val === "boolean") return String(val);
+	return JSON.stringify(val);
+}
+
+// ==================== SAFE MATH EXPRESSION PARSER (NO eval / Function) ====================
+
+type MathToken =
+	| { type: "num"; value: number }
+	| { type: "ident"; value: string }
+	| { type: "op"; value: string }
+	| { type: "lparen" }
+	| { type: "rparen" };
+
+function tokenizeMath(expr: string): MathToken[] {
+	const tokens: MathToken[] = [];
+	let i = 0;
+	while (i < expr.length) {
+		const ch = expr[i];
+		if (/\s/.test(ch)) {
+			i++;
+			continue;
+		}
+		if (ch === "(") {
+			tokens.push({ type: "lparen" });
+			i++;
+			continue;
+		}
+		if (ch === ")") {
+			tokens.push({ type: "rparen" });
+			i++;
+			continue;
+		}
+		// Numbers (including decimals and scientific notation)
+		if (/\d/.test(ch) || (ch === "." && i + 1 < expr.length && /\d/.test(expr[i + 1]))) {
+			const start = i;
+			while (i < expr.length && /[\d.]/.test(expr[i])) i++;
+			if (i < expr.length && (expr[i] === "e" || expr[i] === "E")) {
+				const expPos = i;
+				i++;
+				if (i < expr.length && (expr[i] === "+" || expr[i] === "-")) i++;
+				if (i < expr.length && /\d/.test(expr[i])) {
+					while (i < expr.length && /\d/.test(expr[i])) i++;
+				} else {
+					i = expPos;
+				}
+			}
+			const num = Number(expr.slice(start, i));
+			tokens.push({ type: "num", value: Number.isFinite(num) ? num : 0 });
+			continue;
+		}
+		// Two-character operators
+		const two = expr.slice(i, i + 2);
+		if (two === "==" || two === "!=" || two === "<=" || two === ">=" || two === "&&" || two === "||" || two === "**") {
+			tokens.push({ type: "op", value: two === "**" ? "^" : two });
+			i += 2;
+			continue;
+		}
+		// Single-character operators
+		if ("+-*/%^<>!=".includes(ch)) {
+			tokens.push({ type: "op", value: ch === "=" ? "==" : ch });
+			i++;
+			continue;
+		}
+		// Identifiers (variable names)
+		if (/[a-zA-Z_$]/.test(ch)) {
+			const start = i;
+			while (i < expr.length && /[a-zA-Z0-9_$.]/.test(expr[i])) i++;
+			tokens.push({ type: "ident", value: expr.slice(start, i) });
+			continue;
+		}
+		// Skip unrecognized characters safely
+		i++;
+	}
+	return tokens;
+}
+
+function evaluateSafeMath(expr: string, resolveVar: (name: string) => number): number {
+	const tokens = tokenizeMath(expr);
+	if (tokens.length === 0) return 0;
+	let pos = 0;
+
+	const peek = (): MathToken | undefined => tokens[pos];
+	const consume = (): MathToken | undefined => tokens[pos++];
+
+	const parseOr = (): number => {
+		let left = parseAnd();
+		while (peek()?.type === "op" && (peek() as { value: string }).value === "||") {
+			consume();
+			const right = parseAnd();
+			left = left !== 0 || right !== 0 ? 1 : 0;
+		}
+		return left;
+	};
+
+	const parseAnd = (): number => {
+		let left = parseComparison();
+		while (peek()?.type === "op" && (peek() as { value: string }).value === "&&") {
+			consume();
+			const right = parseComparison();
+			left = left !== 0 && right !== 0 ? 1 : 0;
+		}
+		return left;
+	};
+
+	const parseComparison = (): number => {
+		let left = parseAdditive();
+		while (peek()?.type === "op") {
+			const op = (peek() as { value: string }).value;
+			if (op !== "==" && op !== "!=" && op !== "<" && op !== "<=" && op !== ">" && op !== ">=") {
+				break;
+			}
+			consume();
+			const right = parseAdditive();
+			switch (op) {
+				case "==":
+					left = left === right ? 1 : 0;
+					break;
+				case "!=":
+					left = left !== right ? 1 : 0;
+					break;
+				case "<":
+					left = left < right ? 1 : 0;
+					break;
+				case "<=":
+					left = left <= right ? 1 : 0;
+					break;
+				case ">":
+					left = left > right ? 1 : 0;
+					break;
+				case ">=":
+					left = left >= right ? 1 : 0;
+					break;
+			}
+		}
+		return left;
+	};
+
+	const parseAdditive = (): number => {
+		let left = parseMultiplicative();
+		while (peek()?.type === "op") {
+			const op = (peek() as { value: string }).value;
+			if (op !== "+" && op !== "-") break;
+			consume();
+			const right = parseMultiplicative();
+			left = op === "+" ? left + right : left - right;
+		}
+		return left;
+	};
+
+	const parseMultiplicative = (): number => {
+		let left = parsePower();
+		while (peek()?.type === "op") {
+			const op = (peek() as { value: string }).value;
+			if (op !== "*" && op !== "/" && op !== "%") break;
+			consume();
+			const right = parsePower();
+			if (op === "*") left = left * right;
+			else if (op === "/") left = right !== 0 ? left / right : 0;
+			else left = right !== 0 ? left % right : 0;
+		}
+		return left;
+	};
+
+	const parsePower = (): number => {
+		const base = parseUnary();
+		if (peek()?.type === "op" && (peek() as { value: string }).value === "^") {
+			consume();
+			const exp = parsePower(); // right-associative
+			const res = base ** exp;
+			return Number.isFinite(res) ? res : 0;
+		}
+		return base;
+	};
+
+	const parseUnary = (): number => {
+		const tok = peek();
+		if (tok?.type === "op") {
+			if (tok.value === "+") {
+				consume();
+				return parseUnary();
+			}
+			if (tok.value === "-") {
+				consume();
+				return -parseUnary();
+			}
+			if (tok.value === "!") {
+				consume();
+				return parseUnary() === 0 ? 1 : 0;
+			}
+		}
+		return parsePrimary();
+	};
+
+	const parsePrimary = (): number => {
+		const tok = consume();
+		if (!tok) return 0;
+		if (tok.type === "num") return tok.value;
+		if (tok.type === "ident") {
+			if (tok.value === "true") return 1;
+			if (tok.value === "false") return 0;
+			return resolveVar(tok.value);
+		}
+		if (tok.type === "lparen") {
+			const val = parseOr();
+			if (peek()?.type === "rparen") consume();
+			return val;
+		}
+		return 0;
+	};
+
+	const result = parseOr();
+	return Number.isFinite(result) ? result : 0;
+}
+
+function formatMathResult(n: number): string {
+	if (!Number.isFinite(n)) return "0";
+	if (Object.is(n, -0)) return "0";
+	return String(n);
+}
+
+interface LoopSlotFrame {
+	value: unknown;
+	itemVar?: string;
+}
+
 class CbsEvaluator {
 	private readonly ctx: CbsContext;
 	private readonly variables: Record<string, string>;
 	private readonly globalVariables: Record<string, string>;
 	private readonly tempVariables: Record<string, string>;
+	private readonly loopStack: LoopSlotFrame[] = [];
 	private readonly volatileSet = new Set<string>();
 	private readonly volatileOrder: string[] = [];
 	private readonly seed: string;
@@ -232,6 +632,85 @@ class CbsEvaluator {
 			return new Date(0);
 		}
 		return new Date();
+	}
+
+	private resolveMathVar(name: string): number {
+		if (Object.hasOwn(this.tempVariables, name)) {
+			return toNumber(this.tempVariables[name]);
+		}
+		if (Object.hasOwn(this.variables, name)) {
+			this.markVolatile("getvar");
+			return toNumber(this.variables[name]);
+		}
+		if (Object.hasOwn(this.globalVariables, name)) {
+			this.markVolatile("getglobalvar");
+			return toNumber(this.globalVariables[name]);
+		}
+		return 0;
+	}
+
+	private evalWhenCondition(rawCond: string): boolean {
+		const trimmed = rawCond.trim();
+		if (!trimmed) return false;
+
+		if (trimmed.startsWith("::")) {
+			const parts = splitTopLevelArgs(trimmed.slice(2)).map((p) => this.evalSegment(p).trim());
+			return this.evalWhenOperators(parts);
+		}
+		const evaluated = this.evalSegment(trimmed);
+		return isTruthy(evaluated);
+	}
+
+	private evalWhenOperators(parts: string[]): boolean {
+		if (parts.length === 0) return false;
+		const head = parts[0].toLowerCase();
+		if (head === "keep") {
+			return this.evalWhenOperators(parts.slice(1));
+		}
+		if (head === "not") {
+			return !this.evalWhenOperators(parts.slice(1));
+		}
+		if (head === "var" && parts.length === 2) {
+			this.markVolatile("getvar");
+			return isTruthy(this.variables[parts[1]] ?? "");
+		}
+		if (parts.length === 1) {
+			return isTruthy(parts[0]);
+		}
+		if (parts.length >= 3) {
+			const [left, opRaw, right] = parts;
+			const op = opRaw.toLowerCase();
+			switch (op) {
+				case "is":
+				case "=":
+				case "==":
+					return left === right;
+				case "isnot":
+				case "!=":
+					return left !== right;
+				case ">":
+					return toNumber(left) > toNumber(right);
+				case "<":
+					return toNumber(left) < toNumber(right);
+				case ">=":
+					return toNumber(left) >= toNumber(right);
+				case "<=":
+					return toNumber(left) <= toNumber(right);
+				case "and":
+					return isTruthy(left) && isTruthy(right);
+				case "or":
+					return isTruthy(left) || isTruthy(right);
+				case "vis": {
+					this.markVolatile("getvar");
+					return (this.variables[left] ?? "") === right;
+				}
+				case "tis":
+					return (this.tempVariables[left] ?? "") === right;
+				default:
+					return isTruthy(left);
+			}
+		}
+		return isTruthy(parts[0]);
 	}
 
 	evaluate(input: string): CbsEvalResult {
@@ -276,19 +755,53 @@ class CbsEvaluator {
 				continue;
 			}
 
-			// Handle block conditionals {{#if ...}} and {{#if_pure ...}}
+			// Handle block conditionals {{#if ...}}, {{#if_pure ...}}, {{#when ...}}
 			const ifPureMatch = /^#if_pure(?:\s+([\s\S]*))?$/i.exec(trimmedInner);
 			const ifMatch = !ifPureMatch ? /^#if(?:\s+([\s\S]*))?$/i.exec(trimmedInner) : null;
+			const whenMatch = !ifPureMatch && !ifMatch ? /^#when((?:\s+|::)[\s\S]*)?$/i.exec(trimmedInner) : null;
 
-			if (ifPureMatch || ifMatch) {
+			if (ifPureMatch || ifMatch || whenMatch) {
 				const isPure = Boolean(ifPureMatch);
-				const condExpr = (ifPureMatch ? ifPureMatch[1] : ifMatch?.[1]) ?? "";
+				const condExpr = (ifPureMatch ? ifPureMatch[1] : ifMatch ? ifMatch[1] : whenMatch?.[1]) ?? "";
 				const block = findMatchingIfEnd(input, closeIdx + 2);
 				if (block) {
-					const condValue = this.evalSegment(condExpr);
-					const chosenBranch = isTruthy(condValue) ? block.trueBranch : block.falseBranch;
+					const passed = whenMatch ? this.evalWhenCondition(condExpr) : isTruthy(this.evalSegment(condExpr));
+					const chosenBranch = passed ? block.trueBranch : block.falseBranch;
 					const evaluatedBranch = this.evalSegment(chosenBranch);
 					out += isPure ? evaluatedBranch : evaluatedBranch.trim();
+					i = block.endIndex;
+					continue;
+				}
+			}
+
+			// Handle iteration block {{#each <array> [itemVar]}}...{{/each}}
+			const eachMatch = /^#each((?:\s+|::)[\s\S]*)?$/i.exec(trimmedInner);
+			if (eachMatch) {
+				const block = findMatchingEachEnd(input, closeIdx + 2);
+				if (block) {
+					const { arrayExpr, itemVar } = parseEachHeader(eachMatch[1] ?? "");
+					const evaluatedArray = this.evalSegment(arrayExpr);
+					const items = parseCbsArray(evaluatedArray);
+					const hasPrevTemp = itemVar ? Object.hasOwn(this.tempVariables, itemVar) : false;
+					const prevTemp = itemVar ? this.tempVariables[itemVar] : undefined;
+
+					for (const item of items) {
+						this.loopStack.push({ value: item, itemVar });
+						if (itemVar) {
+							this.tempVariables[itemVar] = stringifyCbsValue(item);
+						}
+						out += this.evalSegment(block.body);
+						this.loopStack.pop();
+					}
+
+					if (itemVar) {
+						if (hasPrevTemp && prevTemp !== undefined) {
+							this.tempVariables[itemVar] = prevTemp;
+						} else {
+							delete this.tempVariables[itemVar];
+						}
+					}
+
 					i = block.endIndex;
 					continue;
 				}
@@ -302,6 +815,15 @@ class CbsEvaluator {
 	}
 
 	private evalMacro(rawInner: string): string {
+		const trimmedRaw = rawInner.trim();
+
+		// Handle shorthand math `{{? <expr>}}` (space-delimited) and `{{?::<expr>}}`
+		if (/^\?(?:\s+|::)/.test(trimmedRaw)) {
+			const exprRaw = trimmedRaw.replace(/^\?(?:\s+|::)/, "");
+			const expandedExpr = this.evalSegment(exprRaw);
+			return formatMathResult(evaluateSafeMath(expandedExpr, (n) => this.resolveMathVar(n)));
+		}
+
 		const rawParts = splitTopLevelArgs(rawInner);
 		const name = this.evalSegment(rawParts[0]).trim().toLowerCase();
 		const args = rawParts.slice(1).map((arg) => this.evalSegment(arg));
@@ -331,6 +853,151 @@ class CbsEvaluator {
 			case "lastcharmessage":
 				this.markVolatile("lastcharmessage");
 				return this.ctx.lastCharMessage ?? "";
+
+			// Context & index macros
+			case "chat_index":
+				this.markVolatile("chat_index");
+				return String(this.ctx.chatIndex ?? 0);
+			case "first_msg_index":
+				this.markVolatile("first_msg_index");
+				return String(this.ctx.firstMsgIndex ?? 0);
+			case "position": {
+				const key = (args[0] ?? "").trim();
+				return key ? (this.ctx.positions?.[key] ?? "") : "";
+			}
+
+			// Safe math
+			case "calc": {
+				const expr = args.join("::");
+				return formatMathResult(evaluateSafeMath(expr, (n) => this.resolveMathVar(n)));
+			}
+
+			// Array & dict macros
+			case "array":
+			case "makearray": {
+				return JSON.stringify(args);
+			}
+			case "dict":
+			case "makedict": {
+				const obj: Record<string, string> = {};
+				for (const entry of args) {
+					const eqIdx = entry.indexOf("=");
+					if (eqIdx !== -1) {
+						const k = entry.slice(0, eqIdx).trim();
+						const v = entry.slice(eqIdx + 1);
+						if (k) obj[k] = v;
+					}
+				}
+				return JSON.stringify(obj);
+			}
+			case "array_element":
+			case "arrayelement": {
+				const arr = parseCbsArray(args[0] ?? "");
+				const rawIdx = Math.trunc(toNumber(args[1] ?? "0"));
+				const idx = rawIdx < 0 ? arr.length + rawIdx : rawIdx;
+				if (idx < 0 || idx >= arr.length) return "";
+				return stringifyCbsValue(arr[idx]);
+			}
+			case "array_length":
+			case "arraylength": {
+				const arr = parseCbsArray(args[0] ?? "");
+				return String(arr.length);
+			}
+			case "array_push":
+			case "arraypush": {
+				const arr = parseCbsArray(args[0] ?? "");
+				for (let k = 1; k < args.length; k++) {
+					arr.push(args[k]);
+				}
+				return JSON.stringify(arr);
+			}
+			case "dict_element":
+			case "dictelement":
+			case "object_element": {
+				const dict = parseCbsDict(args[0] ?? "");
+				const key = (args[1] ?? "").trim();
+				if (!key || !Object.hasOwn(dict, key)) return "";
+				return stringifyCbsValue(dict[key]);
+			}
+			case "slot": {
+				const key = (args[0] ?? "").trim();
+				if (this.loopStack.length === 0) {
+					return key && Object.hasOwn(this.tempVariables, key) ? this.tempVariables[key] : "";
+				}
+				if (key) {
+					// Check matching named itemVar from innermost loop outward
+					for (let idx = this.loopStack.length - 1; idx >= 0; idx--) {
+						const frame = this.loopStack[idx];
+						if (frame.itemVar === key) {
+							return stringifyCbsValue(frame.value);
+						}
+					}
+					const top = this.loopStack[this.loopStack.length - 1].value;
+					if (typeof top === "object" && top !== null && !Array.isArray(top) && Object.hasOwn(top, key)) {
+						return stringifyCbsValue((top as Record<string, unknown>)[key]);
+					}
+					return "";
+				}
+				return stringifyCbsValue(this.loopStack[this.loopStack.length - 1].value);
+			}
+
+			// String macros
+			case "startswith":
+				return (args[0] ?? "").startsWith(args[1] ?? "") ? "1" : "0";
+			case "endswith":
+				return (args[0] ?? "").endsWith(args[1] ?? "") ? "1" : "0";
+			case "contains":
+				return (args[0] ?? "").includes(args[1] ?? "") ? "1" : "0";
+			case "replace": {
+				const str = args[0] ?? "";
+				const from = args[1] ?? "";
+				const to = args[2] ?? "";
+				if (!from) return str;
+				return str.split(from).join(to);
+			}
+			case "split": {
+				const str = args[0] ?? "";
+				const sep = args[1] ?? ",";
+				return JSON.stringify(str.split(sep));
+			}
+			case "join": {
+				const arr = parseCbsArray(args[0] ?? "");
+				const sep = args[1] ?? ",";
+				return arr.map(stringifyCbsValue).join(sep);
+			}
+			case "lower":
+				return (args[0] ?? "").toLowerCase();
+			case "upper":
+				return (args[0] ?? "").toUpperCase();
+			case "length":
+				return String((args[0] ?? "").length);
+
+			// Media & interactive UI macros (deterministic & Tier 0 cache-safe)
+			case "raw": {
+				const assetName = (args[0] ?? "").trim();
+				if (!assetName) return "";
+				return this.ctx.resolveAsset?.(assetName) ?? "";
+			}
+			case "asset": {
+				const assetName = (args[0] ?? "").trim();
+				if (!assetName) return "";
+				const resolved = this.ctx.resolveAsset?.(assetName);
+				return resolved !== undefined ? resolved : `[asset:${assetName}]`;
+			}
+			case "img": {
+				const assetName = (args[0] ?? "").trim();
+				if (!assetName) return "";
+				const resolved = this.ctx.resolveAsset?.(assetName);
+				if (resolved) {
+					return `<img src="${escapeHtmlAttr(resolved)}" alt="${escapeHtmlAttr(assetName)}" class="risu-asset-img" />`;
+				}
+				return `<span class="risu-asset-placeholder" data-risu-asset="${escapeHtmlAttr(assetName)}">${escapeHtmlAttr(assetName)}</span>`;
+			}
+			case "button": {
+				const label = args[0] ?? "";
+				const triggerData = args[1] ?? label;
+				return `<button type="button" class="risu-trigger-btn" data-risu-trigger="${escapeHtmlAttr(triggerData)}">${escapeHtmlAttr(label)}</button>`;
+			}
 
 			// Variables
 			case "getvar": {

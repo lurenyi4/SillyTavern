@@ -1,6 +1,12 @@
 import { type CharacterCard, createScopedVariables, EventBus, type Lorebook, type Preset } from "@pi-sillytavern/core";
 import { describe, expect, it } from "vitest";
-import { PromptTemplatePlugin, parseInitialVariablesContent, seedInitialVariables } from "../src/index.ts";
+import {
+	expandVariableMacros,
+	PromptTemplatePlugin,
+	parseInitialVariablesContent,
+	seedInitialVariables,
+	stripDollarMetaKeys,
+} from "../src/index.ts";
 
 function createTestCharacter(characterBook?: Lorebook): CharacterCard {
 	return {
@@ -253,5 +259,81 @@ describe("ST-Prompt-Template Lifecycle Pipeline & Cache-First Guarantees", () =>
 
 		unregister();
 		expect(eventBus.listenerCount()).toBe(0);
+	});
+
+	it("expands MVU variable macros, strips $-prefixed meta keys, and demotes dynamic macros out of Tier 0", async () => {
+		const vars = createScopedVariables({
+			global: { theme: "noir" },
+			chat: {
+				stats: {
+					hp: 100,
+					$meta: { extensible: true },
+					nested: { $internal: 1, armor: "plate" },
+				},
+			},
+			message: { 0: { mood: "calm" } },
+		});
+
+		expect(stripDollarMetaKeys(vars.chat.stats)).toEqual({
+			hp: 100,
+			nested: { armor: "plate" },
+		});
+
+		const expanded = expandVariableMacros(
+			[
+				"Theme={{get_global_variable::theme}}",
+				"HP={{get_chat_variable::stats.hp}}",
+				"Mood={{get_message_variable::mood}}",
+				"Quoted={{format_chat_variable_quoted::stats.nested.armor}}",
+				"Yaml={{format_chat_variable::stats}}",
+			].join("\n"),
+			vars,
+			{ messageVariables: { mood: "calm" } },
+		);
+		expect(expanded.usedMutableScope).toBe(true);
+		expect(expanded.text).toContain("Theme=noir");
+		expect(expanded.text).toContain("HP=100");
+		expect(expanded.text).toContain("Mood=calm");
+		expect(expanded.text).toContain('Quoted="plate"');
+		expect(expanded.text).toContain("hp: 100");
+		expect(expanded.text).toContain("armor: plate");
+		expect(expanded.text).not.toContain("$meta");
+		expect(expanded.text).not.toContain("$internal");
+
+		// Integration with PromptTemplatePlugin: dynamic variable macros are demoted to Tier 2
+		const preset: Preset = {
+			id: "preset-mvu",
+			name: "MVU Preset",
+			promptBlocks: [
+				{
+					identifier: "mvu-block",
+					name: "MVU Status",
+					role: "system",
+					content: "HP={{get_chat_variable::stats.hp}}",
+					enabled: true,
+					tier: 0,
+				},
+			],
+		};
+
+		const plugin = new PromptTemplatePlugin();
+		const turn1 = await plugin.compileWithTemplates({
+			character: createTestCharacter(),
+			preset,
+			history: [],
+			variables: vars,
+		});
+		(vars.chat.stats as Record<string, unknown>).hp = 45;
+		const turn2 = await plugin.compileWithTemplates({
+			character: createTestCharacter(),
+			preset,
+			history: [],
+			variables: vars,
+		});
+
+		// Tier 0 prefixHash stays identical across turns!
+		expect(turn1.tier0.prefixHash).toBe(turn2.tier0.prefixHash);
+		expect(turn1.tier2.blocks.some((b) => b.content.includes("HP=100"))).toBe(true);
+		expect(turn2.tier2.blocks.some((b) => b.content.includes("HP=45"))).toBe(true);
 	});
 });

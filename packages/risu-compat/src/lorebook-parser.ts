@@ -209,9 +209,17 @@ function normalizeSingleEntry(raw: unknown, index: number): LorebookEntry | null
 			? rec.match_whole_words
 			: typeof rec.matchWholeWords === "boolean"
 				? rec.matchWholeWords
-				: typeof extensions.match_whole_words === "boolean"
-					? extensions.match_whole_words
-					: undefined;
+				: typeof rec.risu_fullWordMatching === "boolean"
+					? rec.risu_fullWordMatching
+					: typeof rec.fullWordMatching === "boolean"
+						? rec.fullWordMatching
+						: typeof extensions.match_whole_words === "boolean"
+							? extensions.match_whole_words
+							: typeof extensions.risu_fullWordMatching === "boolean"
+								? extensions.risu_fullWordMatching
+								: typeof extensions.fullWordMatching === "boolean"
+									? extensions.fullWordMatching
+									: undefined;
 
 	const useRegex =
 		typeof rec.use_regex === "boolean"
@@ -222,7 +230,14 @@ function normalizeSingleEntry(raw: unknown, index: number): LorebookEntry | null
 					? extensions.use_regex
 					: undefined;
 
-	const rawProb = readNumber(rec.probability ?? rec.activationPercent ?? extensions.probability);
+	const rawProb = readNumber(
+		rec.probability ??
+			rec.risu_activationPercent ??
+			rec.activationPercent ??
+			extensions.probability ??
+			extensions.risu_activationPercent ??
+			extensions.activationPercent,
+	);
 	const useProbability = rec.useProbability ?? extensions.useProbability;
 	const probability = useProbability === false ? 100 : rawProb;
 
@@ -378,7 +393,14 @@ function matchesKey(text: string, key: string, entry: LorebookEntry): boolean {
 		}
 	}
 
-	if (entry.matchWholeWords) {
+	const wholeWords =
+		entry.matchWholeWords ??
+		(typeof entry.extensions?.risu_fullWordMatching === "boolean"
+			? entry.extensions.risu_fullWordMatching
+			: typeof entry.extensions?.fullWordMatching === "boolean"
+				? entry.extensions.fullWordMatching
+				: false);
+	if (wholeWords) {
 		return new RegExp(`\\b${escapeRegExp(trimmed)}\\b`, flags).test(text);
 	}
 
@@ -414,7 +436,8 @@ function matchesDynamicEntry(scanText: string, entry: LorebookEntry): boolean {
 
 function passesProbability(entry: LorebookEntry, options: MatchLorebookOptions): boolean {
 	if (options.ignoreProbability) return true;
-	const prob = entry.probability;
+	const prob =
+		entry.probability ?? readNumber(entry.extensions?.risu_activationPercent ?? entry.extensions?.activationPercent);
 	if (prob === undefined || prob >= 100) return true;
 	if (prob <= 0) return false;
 

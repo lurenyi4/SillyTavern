@@ -1,6 +1,6 @@
 import { type CharacterCard, createScopedVariables, type Lorebook } from "@pi-sillytavern/core";
 import { describe, expect, it } from "vitest";
-import { evaluateEjs, lodashLite, matchKeys } from "../src/index.ts";
+import { EjsTemplate, evaluateEjs, jsonPatch, lodashLite, matchKeys, parseJSON } from "../src/index.ts";
 
 const sampleCharacter: CharacterCard = {
 	id: "char-1",
@@ -140,5 +140,90 @@ describe("ST-Prompt-Template EJS Engine", () => {
 
 		expect(() => lodashLite.set({}, "__proto__.polluted", true)).toThrow(/Forbidden property path segment/);
 		expect(() => lodashLite.get({}, "constructor.prototype")).toThrow(/Forbidden property path segment/);
+	});
+
+	it("supports incvar, decvar, delvar, insvar, scope aliases, patchVariables, chat helpers, activewi, define, and evalTemplate", async () => {
+		const variables = createScopedVariables({
+			global: { count: 10 },
+			chat: { hp: 50, temp: "remove-me", tags: ["a"] },
+			message: { 0: { turn: 1 } },
+		});
+
+		const tpl = [
+			"<% incvar('hp', 20); decvar('hp', 5); -%>",
+			"<% insvar('hp', 999); insvar('mana', 30); -%>",
+			"<% delvar('temp'); -%>",
+			"<% incGlobalVar('count', 2); -%>",
+			"<% patchVariables([{ op: 'add', path: '/tags/-', value: 'b' }]); -%>",
+			"<% define('double', (n) => n * 2); -%>",
+			"<% activewi('Chronicle', 'Clocktower Lore'); -%>",
+			"HP=<%= getLocalVar('hp') %> Mana=<%= getvar('mana') %> Temp=<%= getvar('temp', { defaults: 'gone' }) %>",
+			"Count=<%= getGlobalVar('count') %> Tags=<%= getvar('tags').join(',') %>",
+			"Double=<%= double(7) %> Nested=<%= await evalTemplate('<%= 3 * 4 %>') %>",
+			"LastMsg=<%= getChatMessage(-1).mes %> CountMsgs=<%= getChatMessages().length %>",
+			"HasInjected=<%= hasPromptsInjected() %>",
+			"User=<%= userName %> Char=<%= charName %> Asm=<%= assistantName %>",
+			"LastUser=<%= lastUserMessage %>@<%= lastUserMessageId %> LastChar=<%= lastCharMessage %>@<%= lastCharMessageId %> LastId=<%= lastMessageId %>",
+			"STRead=<%= SillyTavern.getContext().name1 %>/<%= SillyTavern.getContext().name2 %> NoJQuery=<%= typeof SillyTavern.$ %>",
+		].join("\n");
+
+		const res = await evaluateEjs(tpl, {
+			variables,
+			character: sampleCharacter,
+			lorebooks: [sampleLorebook],
+			userName: "Traveler",
+			chatId: "chat-42",
+			messages: [
+				{ id: "m0", role: "assistant", content: "Welcome!", createdAt: 1, swipes: [], swipeId: 0 },
+				{ id: "m1", role: "user", content: "Hello Seraphina", createdAt: 2, swipes: [], swipeId: 0 },
+				{ id: "m2", role: "assistant", content: "Greetings Traveler", createdAt: 3, swipes: [], swipeId: 0 },
+			],
+		});
+
+		expect(res.output).toContain("HP=65 Mana=30 Temp=gone");
+		expect(res.output).toContain("Count=12 Tags=a,b");
+		expect(res.output).toContain("Double=14 Nested=12");
+		expect(res.output).toContain("LastMsg=Greetings Traveler CountMsgs=3");
+		expect(res.output).toContain("HasInjected=true");
+		expect(res.output).toContain("User=Traveler Char=Seraphina Asm=Seraphina");
+		expect(res.output).toContain("LastUser=Hello Seraphina@1 LastChar=Greetings Traveler@2 LastId=2");
+		expect(res.output).toContain("STRead=Traveler/Seraphina NoJQuery=undefined");
+		expect(res.injections.some((i) => i.content.includes("The Clocktower strikes thirteen at dusk."))).toBe(true);
+
+		// Read-only SillyTavern proxy ignores mutations and keeps original values intact
+		const roCheck = await evaluateEjs(
+			"<% SillyTavern.getContext().name1 = 'hacked'; %><%= SillyTavern.getContext().name1 %>",
+			{ userName: "Traveler" },
+		);
+		expect(roCheck.output).toBe("Traveler");
+	});
+
+	it("supports RFC 6902 jsonPatch, parseJSON, and EjsTemplate facade", async () => {
+		const doc = { a: 1, b: [10, 20], c: { x: "old" } };
+		const patched = jsonPatch(doc, [
+			{ op: "test", path: "/a", value: 1 },
+			{ op: "replace", path: "/c/x", value: "new" },
+			{ op: "add", path: "/b/-", value: 30 },
+			{ op: "copy", from: "/a", path: "/aCopy" },
+			{ op: "move", from: "/aCopy", path: "/movedA" },
+			{ op: "remove", path: "/a" },
+		]);
+		expect(patched).toEqual({ b: [10, 20, 30], c: { x: "new" }, movedA: 1 });
+		// Original doc untouched (immutable clone)
+		expect(doc.a).toBe(1);
+
+		// Prototype pollution guard
+		expect(() => jsonPatch({}, [{ op: "add", path: "/__proto__/polluted", value: true }])).toThrow(
+			/Forbidden JSON Pointer segment/,
+		);
+
+		expect(parseJSON('{"ok":true}')).toEqual({ ok: true });
+		expect(parseJSON("invalid-json", { fallback: 1 })).toEqual({ fallback: 1 });
+
+		const scoped = createScopedVariables({ global: { g: 1 }, chat: { c: 2 } });
+		const ctx = { variables: scoped, character: sampleCharacter };
+		expect(EjsTemplate.prepareContext(ctx).character?.name).toBe("Seraphina");
+		expect(EjsTemplate.allVariables(scoped)).toEqual({ g: 1, c: 2 });
+		expect(await EjsTemplate.evalTemplate("Val=<%= getvar('c') %>", ctx)).toBe("Val=2");
 	});
 });

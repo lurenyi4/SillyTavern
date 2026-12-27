@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
 	extractIframeBlocks,
 	generateIframeClientShim,
+	IFRAME_RPC_ALLOWED_METHODS,
 	IframeRpcHost,
 	InMemoryTavernHost,
 	type PostMessageTarget,
@@ -146,5 +147,129 @@ describe("Sandboxed Iframe RPC Bridge & HTML Block Extractor", () => {
 		const wrapped = wrapIframeHtml(extracted.blocks[1].html);
 		expect(wrapped).toContain("window.TavernHelper = helper;");
 		expect(wrapped).toContain("<title>Map</title>");
+	});
+
+	it("exposes P2 RPC allowlist, initializeGlobal/waitGlobalInitialized, _, YAML, toastr, EjsTemplate, and Mvu shims in iframe", async () => {
+		expect(IFRAME_RPC_ALLOWED_METHODS.includes("getAllVariables")).toBe(true);
+		expect(IFRAME_RPC_ALLOWED_METHODS.includes("getTavernRegexes")).toBe(true);
+		expect(IFRAME_RPC_ALLOWED_METHODS.includes("createWorldbook")).toBe(true);
+
+		const host = new InMemoryTavernHost({ userName: "Alice" });
+		const helper = new TavernHelper(host);
+		await helper.createChatMessages([{ role: "assistant", message: "Hello!" }]);
+		helper.insertOrAssignVariables({ stat_data: { hp: 77, $meta: "ignore" } }, { type: "chat" });
+
+		const rpcHost = new IframeRpcHost(helper);
+		const iframeMessageListeners: Array<(evt: { data: unknown }) => void> = [];
+		const iframeTarget: PostMessageTarget = {
+			postMessage(message: unknown) {
+				for (const listener of iframeMessageListeners) {
+					listener({ data: message });
+				}
+			},
+		};
+		rpcHost.registerTarget("iframe-p2", iframeTarget);
+
+		const fakeWindow: Record<string, unknown> = {
+			addEventListener(type: string, fn: (evt: { data: unknown }) => void) {
+				if (type === "message") iframeMessageListeners.push(fn);
+			},
+			parent: {
+				postMessage(msg: unknown) {
+					void rpcHost.handleMessage(msg, iframeTarget, { targetId: "iframe-p2" });
+				},
+			},
+		};
+
+		const iframeCtx = vm.createContext({
+			window: fakeWindow,
+			Map,
+			Array,
+			Object,
+			Promise,
+			Error,
+			Date,
+			Math,
+			JSON,
+			RegExp,
+			Number,
+			String,
+			Boolean,
+			setTimeout,
+			clearTimeout,
+			console,
+		});
+
+		vm.runInContext(generateIframeClientShim(), iframeCtx);
+
+		// initializeGlobal & waitGlobalInitialized (immediate, async, timeout)
+		const mvuReady = await vm.runInContext('window.waitGlobalInitialized("Mvu", 500)', iframeCtx);
+		expect(mvuReady).toBeDefined();
+
+		const asyncInit = vm.runInContext(
+			`(() => {
+				const p = window.waitGlobalInitialized("CustomLib", 500);
+				setTimeout(() => window.initializeGlobal("CustomLib", { ready: 42 }), 5);
+				return p;
+			})()`,
+			iframeCtx,
+		);
+		await expect(asyncInit).resolves.toEqual({ ready: 42 });
+
+		await expect(vm.runInContext('window.waitGlobalInitialized("NeverDefined", 25)', iframeCtx)).rejects.toThrow(
+			/waitGlobalInitialized timeout/i,
+		);
+
+		// window._ lodash-lite shim
+		const lodashRes = vm.runInContext(
+			`({
+				got: window._.get({ a: { b: 5 } }, "a.b"),
+				clamped: window._.clamp(200, 0, 100),
+				uniq: window._.uniq([1, 1, 2, 3]),
+				eq: window._.isEqual({ x: [1, 2] }, { x: [1, 2] }),
+			})`,
+			iframeCtx,
+		);
+		expect(lodashRes).toEqual({ got: 5, clamped: 100, uniq: [1, 2, 3], eq: true });
+
+		// window.YAML shim
+		const yamlRes = vm.runInContext(
+			`(() => {
+				const text = window.YAML.stringify({ hp: 77, name: "Alice" });
+				return { text, parsed: window.YAML.parse(text) };
+			})()`,
+			iframeCtx,
+		);
+		expect(yamlRes.text).toContain("hp: 77");
+		expect(yamlRes.parsed).toEqual({ hp: 77, name: "Alice" });
+
+		// window.toastr shim
+		expect(
+			vm.runInContext(
+				'typeof window.toastr.info === "function" && typeof window.toastr.error === "function"',
+				iframeCtx,
+			),
+		).toBe(true);
+
+		// window.EjsTemplate shim (RPC-backed evalTemplate + allVariables + jsonPatch)
+		const ejsEval = await vm.runInContext(
+			"window.EjsTemplate.evalTemplate(\"HP=<%= getvar('stat_data.hp') %>\")",
+			iframeCtx,
+		);
+		expect(ejsEval).toBe("HP=77");
+		const allVars = await vm.runInContext("window.EjsTemplate.allVariables()", iframeCtx);
+		expect((allVars.stat_data as Record<string, unknown>).hp).toBe(77);
+
+		// window.Mvu shim
+		const mvuData = await vm.runInContext('window.Mvu.getMvuData({ type: "chat" })', iframeCtx);
+		expect((mvuData.stat_data as Record<string, unknown>).hp).toBe(77);
+		await vm.runInContext(
+			'window.Mvu.setMvuVariable(window.__mvuTmp = { stat_data: { hp: 77 } }, "stat_data.hp", 90)',
+			iframeCtx,
+		);
+		expect(vm.runInContext("window.__mvuTmp.stat_data.hp", iframeCtx)).toBe(90);
+
+		rpcHost.dispose();
+		helper.dispose();
 	});
 });

@@ -9,15 +9,20 @@ export {
 	parseInjectDirectives,
 } from "./prompt-template/decorators.ts";
 export {
+	allVariables,
 	compileEjsToCode,
 	containsEjsTags,
 	type EjsEvalContext,
 	type EjsEvalResult,
+	EjsTemplate,
 	evaluateEjs,
 	evaluateTemplateExpression,
 	type GetVarOptions,
 	type InjectPromptOptions,
+	type JsonPatchOperation,
+	jsonPatch,
 	matchKeys,
+	parseJSON,
 	type SetVarOptions,
 	type TemplatePromptInjection,
 } from "./prompt-template/ejs-engine.ts";
@@ -48,6 +53,14 @@ export {
 	type SpecialEntryKind,
 	seedInitialVariables,
 } from "./prompt-template/pipeline.ts";
+export {
+	containsVariableMacros,
+	type ExpandVariableMacrosOptions,
+	type ExpandVariableMacrosResult,
+	expandVariableMacros,
+	formatVariableMacroValue,
+	stripDollarMetaKeys,
+} from "./prompt-template/variable-macros.ts";
 
 // Part B: JS-Slash-Runner (TavernHelper) Compatibility Runtime
 export {
@@ -56,6 +69,7 @@ export {
 	type ExtractIframeBlocksResult,
 	extractIframeBlocks,
 	generateIframeClientShim,
+	IFRAME_RPC_ALLOWED_METHODS,
 	type IframeClientShimOptions,
 	type IframeRpcEventPush,
 	IframeRpcHost,
@@ -72,6 +86,7 @@ export {
 	type HostGenerateCallback,
 	InMemoryTavernHost,
 	type InMemoryTavernHostOptions,
+	type ScriptButton,
 	type SlashRunnerPromptInjection,
 	type TavernRuntimeHost,
 } from "./slash-runner/runtime.ts";

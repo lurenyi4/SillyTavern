@@ -53,11 +53,109 @@ export function isRisumBuffer(data: Uint8Array): boolean {
 	return data.length >= 6 && data[0] === RISUM_MAGIC && data[1] === RISUM_VERSION;
 }
 
+function buildParsedRisumModule(mod: RisuModule, rawAssets: Uint8Array[]): ParsedRisumModule {
+	const assets = new Map<string, Uint8Array>();
+	const assetDefs = Array.isArray(mod.assets) ? mod.assets : [];
+
+	for (let i = 0; i < rawAssets.length; i++) {
+		const meta = assetDefs[i];
+		const assetName =
+			Array.isArray(meta) && typeof meta[0] === "string" && meta[0].trim() ? meta[0].trim() : `asset_${i}`;
+		assets.set(assetName, rawAssets[i]);
+	}
+
+	const lorebookEntries = Array.isArray(mod.lorebook) ? parseLorebookEntries(mod.lorebook) : [];
+	const regexScripts = Array.isArray(mod.regex) ? normalizeRegexScripts(mod.regex) : [];
+	const triggerScripts = Array.isArray(mod.trigger) ? normalizeTriggerScripts(mod.trigger) : [];
+
+	return {
+		id: typeof mod.id === "string" && mod.id ? mod.id : "risu-module",
+		name: typeof mod.name === "string" ? mod.name : "Unnamed Module",
+		description: typeof mod.description === "string" ? mod.description : "",
+		...(typeof mod.namespace === "string" ? { namespace: mod.namespace } : {}),
+		lowLevelAccess: Boolean(mod.lowLevelAccess),
+		...(typeof mod.backgroundEmbedding === "string" ? { backgroundEmbedding: mod.backgroundEmbedding } : {}),
+		...(typeof mod.cjs === "string" ? { cjs: mod.cjs } : {}),
+		trigger: Array.isArray(mod.trigger) ? mod.trigger : [],
+		triggerScripts,
+		lorebookEntries,
+		regexScripts,
+		assets,
+		rawAssets,
+		raw: mod,
+	};
+}
+
+function isLikelyJsonBuffer(data: Uint8Array): boolean {
+	let i = 0;
+	// Skip optional UTF-8 BOM
+	if (data.length >= 3 && data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf) {
+		i = 3;
+	}
+	while (i < data.length && (data[i] === 0x20 || data[i] === 0x09 || data[i] === 0x0a || data[i] === 0x0d)) {
+		i++;
+	}
+	return i < data.length && data[i] === 0x7b; // '{'
+}
+
 /**
- * Parses a RisuAI binary `.risum` module buffer into normalized `@pi-sillytavern/core`
- * lorebook entries, regex scripts, assets, and module metadata.
+ * Parses a plaintext RisuAI module JSON string or object:
+ * - `{ type: "risuModule", module: { ... } }`
+ * - `{ type: "risu", module: { ... } }`
+ * - `{ type: "risu", name: ..., lorebook: ..., regex: ..., trigger: ... }`
+ * - bare `RisuModule` object
  */
-export function parseRisum(data: Uint8Array): ParsedRisumModule {
+export function parseRisumModuleJson(input: string | Record<string, unknown>): ParsedRisumModule {
+	const parsed = typeof input === "string" ? (JSON.parse(input) as unknown) : input;
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		throw new Error("Invalid RisuAI module JSON: expected an object");
+	}
+	const rec = parsed as Record<string, unknown>;
+
+	let mod: RisuModule;
+	if ((rec.type === "risuModule" || rec.type === "risu") && typeof rec.module === "object" && rec.module !== null) {
+		mod = rec.module as RisuModule;
+	} else if (rec.type === "risu" || rec.type === "risuModule") {
+		if (typeof rec.data === "object" && rec.data !== null && !Array.isArray(rec.data)) {
+			mod = rec.data as RisuModule;
+		} else {
+			mod = rec as unknown as RisuModule;
+		}
+	} else if (
+		typeof rec.name === "string" &&
+		(Array.isArray(rec.lorebook) ||
+			Array.isArray(rec.regex) ||
+			Array.isArray(rec.trigger) ||
+			typeof rec.id === "string")
+	) {
+		mod = rec as unknown as RisuModule;
+	} else {
+		throw new Error(`Invalid RisuAI module JSON: unrecognized type "${String(rec.type)}"`);
+	}
+
+	return buildParsedRisumModule(mod, []);
+}
+
+/**
+ * Auto-detects and parses either a binary `.risum` buffer or plaintext RisuAI module JSON.
+ */
+export function parseRisumOrModuleJson(input: Uint8Array | string | Record<string, unknown>): ParsedRisumModule {
+	if (typeof input === "string") {
+		return parseRisumModuleJson(input);
+	}
+	if (input instanceof Uint8Array) {
+		if (isRisumBuffer(input)) {
+			return parseRisumBinary(input);
+		}
+		if (isLikelyJsonBuffer(input)) {
+			return parseRisumModuleJson(textDecoder.decode(input));
+		}
+		return parseRisumBinary(input);
+	}
+	return parseRisumModuleJson(input);
+}
+
+function parseRisumBinary(data: Uint8Array): ParsedRisumModule {
 	if (data.length < 6) {
 		throw new Error("Invalid .risum file: buffer too short");
 	}
@@ -112,37 +210,21 @@ export function parseRisum(data: Uint8Array): ParsedRisumModule {
 		rawAssets.push(assetBytes);
 	}
 
-	const mod = mainJson.module;
-	const assets = new Map<string, Uint8Array>();
-	const assetDefs = Array.isArray(mod.assets) ? mod.assets : [];
+	return buildParsedRisumModule(mainJson.module, rawAssets);
+}
 
-	for (let i = 0; i < rawAssets.length; i++) {
-		const meta = assetDefs[i];
-		const assetName =
-			Array.isArray(meta) && typeof meta[0] === "string" && meta[0].trim() ? meta[0].trim() : `asset_${i}`;
-		assets.set(assetName, rawAssets[i]);
+/**
+ * Parses a RisuAI binary `.risum` module buffer (or plaintext RisuAI module JSON)
+ * into normalized `@pi-sillytavern/core` lorebook entries, regex scripts, assets, and module metadata.
+ */
+export function parseRisum(data: Uint8Array | string): ParsedRisumModule {
+	if (typeof data === "string") {
+		return parseRisumModuleJson(data);
 	}
-
-	const lorebookEntries = Array.isArray(mod.lorebook) ? parseLorebookEntries(mod.lorebook) : [];
-	const regexScripts = Array.isArray(mod.regex) ? normalizeRegexScripts(mod.regex) : [];
-	const triggerScripts = Array.isArray(mod.trigger) ? normalizeTriggerScripts(mod.trigger) : [];
-
-	return {
-		id: typeof mod.id === "string" && mod.id ? mod.id : "risu-module",
-		name: typeof mod.name === "string" ? mod.name : "Unnamed Module",
-		description: typeof mod.description === "string" ? mod.description : "",
-		...(typeof mod.namespace === "string" ? { namespace: mod.namespace } : {}),
-		lowLevelAccess: Boolean(mod.lowLevelAccess),
-		...(typeof mod.backgroundEmbedding === "string" ? { backgroundEmbedding: mod.backgroundEmbedding } : {}),
-		...(typeof mod.cjs === "string" ? { cjs: mod.cjs } : {}),
-		trigger: Array.isArray(mod.trigger) ? mod.trigger : [],
-		triggerScripts,
-		lorebookEntries,
-		regexScripts,
-		assets,
-		rawAssets,
-		raw: mod,
-	};
+	if (!isRisumBuffer(data) && isLikelyJsonBuffer(data)) {
+		return parseRisumModuleJson(textDecoder.decode(data));
+	}
+	return parseRisumBinary(data);
 }
 
 /**

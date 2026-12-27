@@ -75,4 +75,71 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		expect(run1.usedVolatileMacros).toEqual(["isodate", "time", "random", "roll"]);
 		expect(run1.text).toContain("Date=1970-01-01 Time=00:00:00");
 	});
+
+	it("evaluates #each loops with {{slot}} and itemVar, plus #when conditionals", () => {
+		const tpl = [
+			"{{#each {{array::apple::banana::cherry}} fruit}}[{{slot}}/{{tempvar::fruit}}]{{/each}}",
+			"|",
+			"{{#when::{{getvar::mood}}::is::happy}}Smiling{{:else}}Stoic{{/when}}",
+			"|",
+			"{{#when::5::>::3}}FiveGtThree{{/when}}",
+		].join("");
+		const res = evaluateCbs(tpl, { variables: { mood: "happy" } });
+		expect(res.text).toBe("[apple/apple][banana/banana][cherry/cherry]|Smiling|FiveGtThree");
+	});
+
+	it("evaluates safe math expressions via {{calc::...}} and {{? ...}} without eval()", () => {
+		const res = evaluateCbs(
+			"A={{calc::2 + 3 * 4}}, B={{? (10 - 4) ^ 2 / 4}}, C={{? hp + bonus * 2}}, D={{calc::10 % 3}}, E={{? 5 > 3 && 2 <= 2}}",
+			{ variables: { hp: 20, bonus: 5 } },
+		);
+		expect(res.text).toBe("A=14, B=9, C=30, D=1, E=1");
+		expect(res.usedVolatileMacros).toContain("getvar");
+	});
+
+	it("evaluates array, dict, and string macros", () => {
+		const res = evaluateCbs(
+			[
+				"arr={{array_element::{{array_push::{{makearray::a::b}}::c}}::2}}",
+				"len={{array_length::{{array::x::y::z}}}}",
+				"dict={{dict_element::{{makedict::hp=100::mp=50}}::mp}}",
+				"sw={{startswith::hello world::hello}}",
+				"ew={{endswith::hello world::world}}",
+				"ct={{contains::hello world::lo wo}}",
+				"rp={{replace::foo-bar-foo::foo::baz}}",
+				"sj={{join::{{split::a,b,c::,}}::|}}",
+				"lu={{lower::AbC}}/{{upper::aBc}}/{{length::hello}}",
+			].join("; "),
+		);
+		expect(res.text).toBe("arr=c; len=3; dict=50; sw=1; ew=1; ct=1; rp=baz-bar-baz; sj=a|b|c; lu=abc/ABC/5");
+		expect(res.isCacheSafe).toBe(true);
+	});
+
+	it("evaluates context/index macros, media macros, and deterministic interactive button macros", () => {
+		const res = evaluateCbs(
+			'idx={{chat_index}}/{{first_msg_index}} pos={{position::hud}} raw={{raw::hero}} asset={{asset::missing}} img={{img::hero}} btn={{button::Attack "Now"::atk_1}}',
+			{
+				chatIndex: 7,
+				firstMsgIndex: 1,
+				positions: { hud: "TOP" },
+				resolveAsset: (name) => (name === "hero" ? "/assets/hero.png" : undefined),
+			},
+		);
+		expect(res.text).toContain("idx=7/1 pos=TOP");
+		expect(res.text).toContain("raw=/assets/hero.png");
+		expect(res.text).toContain("asset=[asset:missing]");
+		expect(res.text).toContain('<img src="/assets/hero.png" alt="hero" class="risu-asset-img" />');
+		expect(res.text).toContain(
+			'<button type="button" class="risu-trigger-btn" data-risu-trigger="atk_1">Attack &quot;Now&quot;</button>',
+		);
+		expect(res.usedVolatileMacros).toEqual(["chat_index", "first_msg_index"]);
+
+		// Media & button macros alone must remain Tier 0 cache-safe
+		const staticMedia = evaluateCbs("{{img::hero}}{{button::Go::go_1}}", {
+			deterministicMode: true,
+			resolveAsset: () => "/assets/hero.png",
+		});
+		expect(staticMedia.isCacheSafe).toBe(true);
+		expect(staticMedia.usedVolatileMacros).toEqual([]);
+	});
 });
