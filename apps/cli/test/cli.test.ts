@@ -164,4 +164,68 @@ describe("@pi-sillytavern/cli commands", () => {
 		expect(code).toBe(0);
 		expect(out.join("\n")).toContain("pi-sillytavern Cache Benchmark");
 	});
+
+	it("preserves sticky hysteresis previousCheckpointIndex across long-context bench-cache turns", async () => {
+		const cardPath = join(tmpDir, "long-ctx-card.png");
+		const presetPath = join(tmpDir, "tight-ctx-preset.json");
+		const pngBytes = writeCharacterCardPng(new Uint8Array(MINIMAL_PNG), {
+			id: "long-ctx-char",
+			spec: "chara_card_v3",
+			specVersion: "3.0",
+			name: "Vega",
+			description: "Keeper of long conversations.",
+			personality: "Concise.",
+			scenario: "Archive.",
+			firstMes: "Ready.",
+			mesExample: "",
+			creatorNotes: "",
+			systemPrompt: "Stay in character.",
+			postHistoryInstructions: "",
+			alternateGreetings: [],
+			tags: [],
+			creator: "test",
+			characterVersion: "1.0",
+			extensions: {},
+		});
+		await writeFile(cardPath, pngBytes);
+		// Small max_context so Tier 1 compaction triggers during an 8-turn benchmark
+		await writeFile(
+			presetPath,
+			JSON.stringify({
+				name: "Tight Context Preset",
+				max_context: 300,
+				openai_max_tokens: 64,
+				prompts: [
+					{ identifier: "main", name: "System", role: "system", content: "Be concise.", enabled: true },
+					{ identifier: "chatHistory", name: "Chat History", marker: true, enabled: true },
+				],
+			}),
+		);
+
+		const result = await runBenchCache({
+			cardPath,
+			presetPath,
+			turns: 10,
+			provider: "faux",
+			maxContextTokens: 250,
+		});
+
+		expect(result.turns).toHaveLength(10);
+		// Compaction must have advanced checkpointIndex at least once
+		const maxCheckpoint = Math.max(...result.turns.map((r) => r.checkpointIndex));
+		expect(maxCheckpoint).toBeGreaterThan(0);
+
+		// Once compacted, sticky hysteresis should hold checkpointIndex steady across at least one subsequent turn
+		let stickyTransitions = 0;
+		for (let i = 1; i < result.turns.length; i++) {
+			const prev = result.turns[i - 1];
+			const curr = result.turns[i];
+			expect(curr.checkpointIndex).toBeGreaterThanOrEqual(prev.checkpointIndex);
+			if (prev.checkpointIndex > 0 && curr.checkpointIndex === prev.checkpointIndex) {
+				stickyTransitions++;
+				expect(curr.tier1Preserved).toBe(true);
+			}
+		}
+		expect(stickyTransitions).toBeGreaterThan(0);
+	});
 });

@@ -161,13 +161,55 @@ function escapeHtml(text: string): string {
 		.replaceAll("'", "&#39;");
 }
 
+const RISU_BUTTON_TAG_RE =
+	/<button\s+type="button"\s+class="risu-trigger-btn"\s+data-risu-trigger="([^"]*)">([^<]*)<\/button>/g;
+const RISU_ASSET_IMG_RE = /<img\s+src="(\/api\/assets\/[^"]*)"\s+alt="([^"]*)"\s+class="risu-asset-img"\s*\/>/g;
+const MESSAGE_MUTATING_RPC_METHODS = new Set([
+	"setChatMessages",
+	"createChatMessages",
+	"deleteChatMessages",
+	"rotateChatMessages",
+]);
+
+function unescapeBasicEntities(text: string): string {
+	return text
+		.replaceAll("&quot;", '"')
+		.replaceAll("&#39;", "'")
+		.replaceAll("&lt;", "<")
+		.replaceAll("&gt;", ">")
+		.replaceAll("&amp;", "&");
+}
+
 function renderBasicMarkdown(text: string): string {
-	const escaped = escapeHtml(text);
-	return escaped
+	const preservedTokens: string[] = [];
+	const tokenized = text
+		.replace(RISU_BUTTON_TAG_RE, (_match, rawData: string, rawLabel: string) => {
+			const safeData = escapeHtml(unescapeBasicEntities(rawData));
+			const safeLabel = escapeHtml(unescapeBasicEntities(rawLabel));
+			const idx = preservedTokens.length;
+			preservedTokens.push(
+				`<button type="button" class="risu-trigger-btn" data-risu-trigger="${safeData}">${safeLabel}</button>`,
+			);
+			return `\uE000RISU_TOKEN_${idx}\uE001`;
+		})
+		.replace(RISU_ASSET_IMG_RE, (_match, rawSrc: string, rawAlt: string) => {
+			const safeSrc = escapeHtml(unescapeBasicEntities(rawSrc));
+			const safeAlt = escapeHtml(unescapeBasicEntities(rawAlt));
+			const idx = preservedTokens.length;
+			preservedTokens.push(`<img src="${safeSrc}" alt="${safeAlt}" class="risu-asset-img" />`);
+			return `\uE000RISU_TOKEN_${idx}\uE001`;
+		});
+
+	let html = escapeHtml(tokenized)
 		.replace(/```([\s\S]*?)```/g, "<pre><code>$1</code></pre>")
 		.replace(/`([^`]+)`/g, "<code>$1</code>")
 		.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
 		.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+
+	for (let i = 0; i < preservedTokens.length; i++) {
+		html = html.replace(`\uE000RISU_TOKEN_${i}\uE001`, preservedTokens[i]);
+	}
+	return html;
 }
 
 function renderSidebar(): void {
@@ -235,7 +277,7 @@ function renderSidebar(): void {
 	}
 }
 
-function buildMessageElement(msg: RenderedMessage): HTMLDivElement {
+function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: boolean } = {}): HTMLDivElement {
 	const card = document.createElement("div");
 	card.className = `message role-${msg.role}`;
 	card.dataset.messageId = msg.id;
@@ -269,6 +311,17 @@ function buildMessageElement(msg: RenderedMessage): HTMLDivElement {
 		nextSwipe.addEventListener("click", () => mutateMessage({ action: "swipe", messageId: msg.id, direction: 1 }));
 
 		actions.append(prevSwipe, swipeLabel, nextSwipe);
+	}
+
+	if (options.isLastAssistant) {
+		const regenBtn = document.createElement("button");
+		regenBtn.className = "msg-btn regen-btn";
+		regenBtn.textContent = "↻ Regenerate";
+		regenBtn.title = "Generate a new swipe";
+		regenBtn.addEventListener("click", () => {
+			void regenerateLastAssistant(msg.id);
+		});
+		actions.appendChild(regenBtn);
 	}
 
 	const editBtn = document.createElement("button");
@@ -341,8 +394,17 @@ function renderChat(): void {
 	titleEl.textContent = state.activeChat.title || `Chat ${state.activeChat.id.slice(0, 8)}`;
 	container.innerHTML = "";
 
-	for (const msg of state.activeChat.messages) {
-		container.appendChild(buildMessageElement(msg));
+	let lastAssistantIndex = -1;
+	for (let i = state.activeChat.messages.length - 1; i >= 0; i--) {
+		if (state.activeChat.messages[i].role === "assistant") {
+			lastAssistantIndex = i;
+			break;
+		}
+	}
+
+	for (let i = 0; i < state.activeChat.messages.length; i++) {
+		const msg = state.activeChat.messages[i];
+		container.appendChild(buildMessageElement(msg, { isLastAssistant: i === lastAssistantIndex }));
 	}
 	container.scrollTop = container.scrollHeight;
 }
@@ -518,48 +580,53 @@ async function mutateMessage(payload: Record<string, unknown>): Promise<void> {
 	renderChat();
 }
 
-async function sendPrompt(inputText: string): Promise<void> {
-	const trimmed = inputText.trim();
-	if (!trimmed) return;
-
-	if (!state.activeChat) {
-		await createNewChat();
-	}
+async function runManualTrigger(triggerData: string, buttonEl?: HTMLButtonElement): Promise<void> {
 	if (!state.activeChat) return;
-
-	// Slash command path
-	if (trimmed.startsWith("/")) {
-		await mutateMessage({ action: "slash", command: trimmed });
-		return;
-	}
-
 	const chatId = state.activeChat.id;
+	if (buttonEl) {
+		buttonEl.disabled = true;
+	}
+	try {
+		const res = await apiJson<{ chat: ChatDetail }>(`/api/chats/${encodeURIComponent(chatId)}/trigger`, {
+			method: "POST",
+			body: JSON.stringify({
+				mode: "manual",
+				data: triggerData,
+				triggerData,
+			}),
+		});
+		state.activeChat = res.chat;
+		renderChat();
+		await refreshDiagnostics(chatId);
+	} catch (error) {
+		console.error("Manual trigger failed:", error);
+	} finally {
+		if (buttonEl) {
+			buttonEl.disabled = false;
+		}
+	}
+}
+
+async function streamGeneration(
+	chatId: string,
+	payload: Record<string, unknown>,
+	targetCard: HTMLDivElement,
+): Promise<void> {
 	const container = el<HTMLDivElement>("messages-container");
-
-	// Optimistically append user message & streaming assistant placeholder
-	const optimisticUser: RenderedMessage = {
-		id: `pending-user-${Date.now()}`,
-		role: "user",
-		name: "You",
-		content: trimmed,
-		swipes: [],
-		swipeId: 0,
-	};
-	container.appendChild(buildMessageElement(optimisticUser));
-
-	const assistantCard = document.createElement("div");
-	assistantCard.className = "message role-assistant";
-	assistantCard.innerHTML = `
-		<div class="message-header"><span class="message-author">Assistant</span></div>
-		<details class="reasoning-block hidden"><summary>Thought Process</summary><div class="reasoning-content"></div></details>
-		<div class="message-body"></div>
-	`;
-	container.appendChild(assistantCard);
-	container.scrollTop = container.scrollHeight;
-
-	const reasoningDetails = assistantCard.querySelector(".reasoning-block") as HTMLDetailsElement;
-	const reasoningBody = assistantCard.querySelector(".reasoning-content") as HTMLDivElement;
-	const textBody = assistantCard.querySelector(".message-body") as HTMLDivElement;
+	let reasoningDetails = targetCard.querySelector(".reasoning-block") as HTMLDetailsElement | null;
+	if (!reasoningDetails) {
+		reasoningDetails = document.createElement("details");
+		reasoningDetails.className = "reasoning-block hidden";
+		reasoningDetails.innerHTML = '<summary>Thought Process</summary><div class="reasoning-content"></div>';
+		const bodyEl = targetCard.querySelector(".message-body");
+		if (bodyEl) {
+			targetCard.insertBefore(reasoningDetails, bodyEl);
+		} else {
+			targetCard.appendChild(reasoningDetails);
+		}
+	}
+	const reasoningBody = reasoningDetails.querySelector(".reasoning-content") as HTMLDivElement;
+	const textBody = targetCard.querySelector(".message-body") as HTMLDivElement;
 
 	const abortController = new AbortController();
 	state.abortController = abortController;
@@ -569,15 +636,15 @@ async function sendPrompt(inputText: string): Promise<void> {
 
 	let streamedText = "";
 	let streamedReasoning = "";
+	textBody.innerHTML = "";
+	reasoningBody.textContent = "";
+	reasoningDetails.classList.add("hidden");
 
 	try {
 		const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}/generate`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({
-				userInput: trimmed,
-				presetId: state.activePresetId || undefined,
-			}),
+			body: JSON.stringify(payload),
 			signal: abortController.signal,
 		});
 
@@ -643,6 +710,83 @@ async function sendPrompt(inputText: string): Promise<void> {
 	}
 }
 
+async function regenerateLastAssistant(messageId: string): Promise<void> {
+	if (!state.activeChat || state.abortController) return;
+	const chatId = state.activeChat.id;
+	const container = el<HTMLDivElement>("messages-container");
+	let targetCard = container.querySelector(
+		`.message[data-message-id="${CSS.escape(messageId)}"]`,
+	) as HTMLDivElement | null;
+	if (!targetCard) {
+		targetCard = document.createElement("div");
+		targetCard.className = "message role-assistant";
+		targetCard.innerHTML = `
+			<div class="message-header"><span class="message-author">Assistant</span></div>
+			<details class="reasoning-block hidden"><summary>Thought Process</summary><div class="reasoning-content"></div></details>
+			<div class="message-body"></div>
+		`;
+		container.appendChild(targetCard);
+	}
+	await streamGeneration(
+		chatId,
+		{
+			regenerate: true,
+			swipeMessageId: messageId,
+			presetId: state.activePresetId || undefined,
+		},
+		targetCard,
+	);
+}
+
+async function sendPrompt(inputText: string): Promise<void> {
+	const trimmed = inputText.trim();
+	if (!trimmed) return;
+
+	if (!state.activeChat) {
+		await createNewChat();
+	}
+	if (!state.activeChat) return;
+
+	// Slash command path
+	if (trimmed.startsWith("/")) {
+		await mutateMessage({ action: "slash", command: trimmed });
+		return;
+	}
+
+	const chatId = state.activeChat.id;
+	const container = el<HTMLDivElement>("messages-container");
+
+	// Optimistically append user message & streaming assistant placeholder
+	const optimisticUser: RenderedMessage = {
+		id: `pending-user-${Date.now()}`,
+		role: "user",
+		name: "You",
+		content: trimmed,
+		swipes: [],
+		swipeId: 0,
+	};
+	container.appendChild(buildMessageElement(optimisticUser));
+
+	const assistantCard = document.createElement("div");
+	assistantCard.className = "message role-assistant";
+	assistantCard.innerHTML = `
+		<div class="message-header"><span class="message-author">Assistant</span></div>
+		<details class="reasoning-block hidden"><summary>Thought Process</summary><div class="reasoning-content"></div></details>
+		<div class="message-body"></div>
+	`;
+	container.appendChild(assistantCard);
+	container.scrollTop = container.scrollHeight;
+
+	await streamGeneration(
+		chatId,
+		{
+			userInput: trimmed,
+			presetId: state.activePresetId || undefined,
+		},
+		assistantCard,
+	);
+}
+
 async function importFiles(files: FileList | File[]): Promise<void> {
 	const statusEl = el("import-status");
 	statusEl.className = "import-status";
@@ -684,14 +828,20 @@ function setupIframeRpcRelay(): void {
 		if (!source || !state.activeChat) return;
 
 		try {
-			const response = await apiJson<Record<string, unknown>>(
-				`/api/chats/${encodeURIComponent(state.activeChat.id)}/rpc`,
-				{
-					method: "POST",
-					body: JSON.stringify(data),
-				},
-			);
+			const activeChatId = state.activeChat.id;
+			const response = await apiJson<Record<string, unknown>>(`/api/chats/${encodeURIComponent(activeChatId)}/rpc`, {
+				method: "POST",
+				body: JSON.stringify(data),
+			});
 			source.postMessage(response, "*");
+			if (
+				!response.error &&
+				typeof data.method === "string" &&
+				MESSAGE_MUTATING_RPC_METHODS.has(data.method) &&
+				state.activeChat?.id === activeChatId
+			) {
+				await openChat(activeChatId);
+			}
 		} catch (error) {
 			source.postMessage(
 				{
@@ -715,6 +865,12 @@ function setupEvents(): void {
 	});
 	el("new-chat-btn").addEventListener("click", () => {
 		void createNewChat();
+	});
+	el("messages-container").addEventListener("click", (ev) => {
+		const target = (ev.target as HTMLElement | null)?.closest(".risu-trigger-btn") as HTMLButtonElement | null;
+		if (!target || !state.activeChat) return;
+		const triggerData = target.dataset.risuTrigger ?? "";
+		void runManualTrigger(triggerData, target);
 	});
 	el<HTMLSelectElement>("preset-select").addEventListener("change", (ev) => {
 		state.activePresetId = (ev.target as HTMLSelectElement).value;
