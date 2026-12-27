@@ -19,6 +19,17 @@ export {
 	parseLorebookEntries,
 } from "./lorebook-parser.ts";
 export {
+	InMemoryTriggerHost,
+	type InMemoryTriggerHostOptions,
+	type LuaAlertRecord,
+	type LuaEditType,
+	RisuLuaEngine,
+	type RisuLuaEngineOptions,
+	type TriggerChatMessage,
+	type TriggerLorebookEntry,
+	type TriggerRuntimeHost,
+} from "./lua-engine.ts";
+export {
 	decryptRisuBuffer,
 	type EncodeRisupOptions,
 	encodeRisup,
@@ -45,3 +56,12 @@ export {
 	type RisuModule,
 } from "./risum-parser.ts";
 export { decodeRPack, encodeRPack, RPACK_DECODE_MAP, RPACK_ENCODE_MAP } from "./rpack.ts";
+export {
+	normalizeTriggerScripts,
+	TriggerEngine,
+	type TriggerEngineOptions,
+	type TriggerPromptInjection,
+	type TriggerRunMode,
+	type TriggerRunOptions,
+	type TriggerRunResult,
+} from "./trigger-engine.ts";
