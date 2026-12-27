@@ -155,6 +155,75 @@ function encodeTextChunk(keyword: string, text: string): Uint8Array {
 	return encodePngChunk("tEXt", payload);
 }
 
+function normalizeRisuAssetUri(rawUri: string): string {
+	const trimmed = rawUri.trim();
+	if (/^\d+$/.test(trimmed)) {
+		return `__asset:${trimmed}`;
+	}
+	return trimmed;
+}
+
+function inferAssetExt(uri: string, fallback = "png"): string {
+	const clean = uri.split("?")[0].split("#")[0];
+	const dot = clean.lastIndexOf(".");
+	if (dot !== -1 && dot < clean.length - 1) {
+		const ext = clean.slice(dot + 1).toLowerCase();
+		if (/^[a-z0-9]{1,8}$/.test(ext)) return ext;
+	}
+	return fallback;
+}
+
+function normalizeRisuV2Assets(risuai: Record<string, unknown> | undefined): CharacterAsset[] {
+	if (!risuai) return [];
+	const out: CharacterAsset[] = [];
+
+	if (Array.isArray(risuai.emotions)) {
+		for (let i = 0; i < risuai.emotions.length; i++) {
+			const item = risuai.emotions[i];
+			if (Array.isArray(item) && item.length >= 2) {
+				const name = typeof item[0] === "string" ? item[0].trim() : `emotion_${i}`;
+				const rawUri = typeof item[1] === "string" ? item[1] : String(item[1] ?? "");
+				if (!rawUri) continue;
+				const uri = normalizeRisuAssetUri(rawUri);
+				const ext = typeof item[2] === "string" && item[2].trim() ? item[2].trim() : inferAssetExt(uri, "png");
+				out.push({ type: "emotion", name, uri, ext });
+			}
+		}
+	}
+
+	if (Array.isArray(risuai.additionalAssets)) {
+		for (let i = 0; i < risuai.additionalAssets.length; i++) {
+			const item = risuai.additionalAssets[i];
+			if (Array.isArray(item) && item.length >= 2) {
+				const name = typeof item[0] === "string" ? item[0].trim() : `asset_${i}`;
+				const rawUri = typeof item[1] === "string" ? item[1] : String(item[1] ?? "");
+				if (!rawUri) continue;
+				const uri = normalizeRisuAssetUri(rawUri);
+				const ext = typeof item[2] === "string" && item[2].trim() ? item[2].trim() : inferAssetExt(uri, "png");
+				out.push({ type: "x_risu_asset", name, uri, ext });
+			}
+		}
+	}
+
+	return out;
+}
+
+function mergeNormalizedAssets(
+	baseAssets: CharacterAsset[] | undefined,
+	extraAssets: CharacterAsset[],
+): CharacterAsset[] | undefined {
+	if ((!baseAssets || baseAssets.length === 0) && extraAssets.length === 0) return undefined;
+	const merged: CharacterAsset[] = [];
+	const seen = new Set<string>();
+	for (const asset of [...(baseAssets ?? []), ...extraAssets]) {
+		const key = `${asset.type}\0${asset.name}\0${asset.uri}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		merged.push(asset);
+	}
+	return merged.length > 0 ? merged : undefined;
+}
+
 function normalizeAssets(rawAssets: unknown): CharacterAsset[] | undefined {
 	if (!Array.isArray(rawAssets)) return undefined;
 	const out: CharacterAsset[] = [];
@@ -236,7 +305,23 @@ function normalizeCardObject(raw: unknown): {
 		triggerScripts.push(...normalizeTriggerScripts(risuai.triggers));
 	}
 
-	const assets = normalizeAssets(src.assets);
+	const risuV2Assets = normalizeRisuV2Assets(risuai);
+	const assets = mergeNormalizedAssets(normalizeAssets(src.assets), risuV2Assets);
+	if (risuai) {
+		const normalizedRisuExt: Record<string, unknown> = { ...risuai };
+		if (src.defaultVariables !== undefined && normalizedRisuExt.defaultVariables === undefined) {
+			normalizedRisuExt.defaultVariables = src.defaultVariables;
+		}
+		if (src.backgroundHTML !== undefined && normalizedRisuExt.backgroundHTML === undefined) {
+			normalizedRisuExt.backgroundHTML = src.backgroundHTML;
+		}
+		extensions.risuai = normalizedRisuExt;
+	} else if (src.defaultVariables !== undefined || src.backgroundHTML !== undefined) {
+		extensions.risuai = {
+			...(src.defaultVariables !== undefined ? { defaultVariables: src.defaultVariables } : {}),
+			...(src.backgroundHTML !== undefined ? { backgroundHTML: src.backgroundHTML } : {}),
+		};
+	}
 	const groupOnlyGreetings = asStringArray(src.group_only_greetings);
 	const source = asStringArray(src.source);
 	const nickname = asString(src.nickname) || undefined;

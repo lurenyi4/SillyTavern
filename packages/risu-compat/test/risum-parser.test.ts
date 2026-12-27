@@ -1,4 +1,11 @@
-import { encodeRisum, isRisumBuffer, parseRisum, type RisuModule } from "@pi-sillytavern/risu-compat";
+import {
+	encodeRisum,
+	isRisumBuffer,
+	parseRisum,
+	parseRisumModuleJson,
+	parseRisumOrModuleJson,
+	type RisuModule,
+} from "@pi-sillytavern/risu-compat";
 import { describe, expect, it } from "vitest";
 
 describe(".risum binary module parser & encoder", () => {
@@ -91,5 +98,57 @@ describe(".risum binary module parser & encoder", () => {
 	it("rejects invalid magic bytes or unsupported versions", () => {
 		expect(() => parseRisum(new Uint8Array([0x00, 0x00, 0, 0, 0, 0]))).toThrow(/magic byte/i);
 		expect(() => parseRisum(new Uint8Array([0x6f, 0x01, 0, 0, 0, 0]))).toThrow(/version/i);
+	});
+
+	it("parses plaintext Risu module JSON (risuModule, risu, bare) and auto-detects JSON in parseRisum", () => {
+		const wrappedJson = JSON.stringify({
+			type: "risuModule",
+			module: {
+				id: "json-mod-1",
+				name: "Plaintext Module",
+				description: "Exported as JSON",
+				lorebook: [
+					{
+						key: "alchemy",
+						comment: "Alchemy Rules",
+						content: "Equivalent exchange.",
+						alwaysActive: false,
+						insertorder: 20,
+					},
+				],
+				regex: [
+					{
+						comment: "Trans Rule",
+						in: "hello",
+						out: "bonjour",
+						type: "edittrans",
+						flag: "gi",
+						ableFlag: true,
+					},
+				],
+			},
+		});
+
+		const fromWrapped = parseRisumModuleJson(wrappedJson);
+		expect(fromWrapped.id).toBe("json-mod-1");
+		expect(fromWrapped.name).toBe("Plaintext Module");
+		expect(fromWrapped.lorebookEntries).toHaveLength(1);
+		expect(fromWrapped.lorebookEntries[0].keys).toEqual(["alchemy"]);
+		expect(fromWrapped.regexScripts).toHaveLength(1);
+		expect(fromWrapped.regexScripts[0].placement).toEqual(["translation"]);
+
+		const fromRisuType = parseRisumOrModuleJson({
+			type: "risu",
+			name: "Flat Risu Module",
+			lorebook: [],
+			regex: [],
+		});
+		expect(fromRisuType.name).toBe("Flat Risu Module");
+
+		// Auto-detect UTF-8 JSON bytes in parseRisum
+		const utf8Bytes = new TextEncoder().encode(wrappedJson);
+		const fromBytes = parseRisum(utf8Bytes);
+		expect(fromBytes.name).toBe("Plaintext Module");
+		expect(parseRisumOrModuleJson(utf8Bytes).id).toBe("json-mod-1");
 	});
 });

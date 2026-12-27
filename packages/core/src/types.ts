@@ -160,7 +160,7 @@ export interface ChatSession {
 	metadata?: Record<string, unknown>;
 }
 
-export type RegexPlacement = "user_input" | "ai_output" | "slash_command" | "world_info" | "prompt";
+export type RegexPlacement = "user_input" | "ai_output" | "slash_command" | "world_info" | "prompt" | "translation";
 
 export interface RegexScript {
 	id: string;

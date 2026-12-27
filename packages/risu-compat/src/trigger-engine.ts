@@ -44,6 +44,8 @@ export interface TriggerEngineOptions {
 	luaTimeoutMs?: number;
 	/** Maximum nested `runtrigger` recursion depth (default: 8). */
 	maxRecursionDepth?: number;
+	/** Maximum iterations for Trigger V2 `v2Loop` / `v2LoopNTimes` to prevent infinite loops (default: 1000). */
+	maxLoopIterations?: number;
 }
 
 const VALID_TRIGGER_TYPES = new Set<TriggerScriptType>([
@@ -200,11 +202,13 @@ function hashScriptKey(index: number, code: string): string {
 export class TriggerEngine {
 	private readonly luaTimeoutMs: number;
 	private readonly maxRecursionDepth: number;
+	private readonly maxLoopIterations: number;
 	private readonly luaEngines = new Map<string, RisuLuaEngine>();
 
 	constructor(options: TriggerEngineOptions = {}) {
 		this.luaTimeoutMs = options.luaTimeoutMs ?? 5000;
 		this.maxRecursionDepth = options.maxRecursionDepth ?? 8;
+		this.maxLoopIterations = options.maxLoopIterations ?? 1000;
 	}
 
 	/**
@@ -381,7 +385,86 @@ export class TriggerEngine {
 		return true;
 	}
 
-	private async executeEffects(
+	private resolveV2Value(rawVal: unknown, valueType: unknown, host: TriggerRuntimeHost): string {
+		const str = typeof rawVal === "string" ? rawVal : rawVal === undefined || rawVal === null ? "" : String(rawVal);
+		if (valueType === "var") {
+			return host.getChatVar(str);
+		}
+		return evalTextWithCbs(str, host);
+	}
+
+	private evalV2Condition(eff: Record<string, unknown>, host: TriggerRuntimeHost): boolean {
+		const isAdvanced = eff.type === "v2IfAdvanced";
+		const sourceType = eff.sourceType ?? (isAdvanced ? "var" : "var");
+		const targetType = eff.targetType ?? eff.valueType ?? "value";
+		const left = this.resolveV2Value(eff.source ?? eff.var ?? "", sourceType, host);
+		const right = this.resolveV2Value(eff.target ?? eff.value ?? "", targetType, host);
+		const op =
+			typeof eff.condition === "string" ? eff.condition : typeof eff.operator === "string" ? eff.operator : "=";
+
+		switch (op) {
+			case "=":
+			case "==":
+			case "equal":
+				return left.trim() === right.trim();
+			case "!=":
+			case "not_equal":
+				return left.trim() !== right.trim();
+			case ">":
+			case "greater":
+				return toFiniteNumber(left) > toFiniteNumber(right);
+			case "<":
+			case "less":
+				return toFiniteNumber(left) < toFiniteNumber(right);
+			case ">=":
+			case "greater_equal":
+				return toFiniteNumber(left) >= toFiniteNumber(right);
+			case "<=":
+			case "less_equal":
+				return toFiniteNumber(left) <= toFiniteNumber(right);
+			case "similar":
+			case "in":
+				return left.toLowerCase().includes(right.toLowerCase());
+			case "not_in":
+				return !left.toLowerCase().includes(right.toLowerCase());
+			case "null": {
+				const trimmed = left.trim().toLowerCase();
+				return trimmed === "" || trimmed === "null" || trimmed === "undefined";
+			}
+			case "truthy":
+				return isTruthyValue(left);
+			default:
+				return compareValues(left, right, op as TriggerConditionOperator);
+		}
+	}
+
+	private getEffectIndent(eff: TriggerEffect): number {
+		const indent = (eff as { indent?: unknown }).indent;
+		return typeof indent === "number" && Number.isFinite(indent) ? indent : 0;
+	}
+
+	/**
+	 * Finds the exclusive end index of an indented V2 block starting at `blockStart`
+	 * (all consecutive effects with `indent > parentIndent`, stopping at `v2EndIndent` at `indent <= parentIndent`).
+	 */
+	private findV2BlockEnd(effects: readonly TriggerEffect[], blockStart: number, parentIndent: number): number {
+		let k = blockStart;
+		while (k < effects.length) {
+			const e = effects[k];
+			const ind = this.getEffectIndent(e);
+			if (e.type === "v2EndIndent" && ind <= parentIndent) {
+				return k;
+			}
+			if (ind <= parentIndent) {
+				return k;
+			}
+			k++;
+		}
+		return k;
+	}
+
+	private async executeEffectList(
+		effects: readonly TriggerEffect[],
 		script: TriggerScript,
 		scriptIndex: number,
 		mode: TriggerRunMode,
@@ -390,10 +473,13 @@ export class TriggerEngine {
 		options: TriggerRunOptions,
 		result: TriggerRunResult,
 		depth: number,
-	): Promise<void> {
-		for (let j = 0; j < script.effect.length; j++) {
+	): Promise<{ brokeLoop: boolean }> {
+		let lastIfPassed: boolean | undefined;
+
+		for (let j = 0; j < effects.length; j++) {
 			if (result.stopped) break;
-			const eff = script.effect[j];
+			const eff = effects[j];
+			const effRec = eff as Record<string, unknown>;
 
 			// Lua / V2 code effects
 			const luaCode = extractLuaCodeFromEffect(eff);
@@ -420,6 +506,223 @@ export class TriggerEngine {
 			}
 
 			switch (eff.type) {
+				case "v2Header":
+				case "v2EndIndent":
+					// Visual V2 header (without Lua code) or block end marker
+					break;
+
+				case "v2BreakLoop":
+					return { brokeLoop: true };
+
+				case "v2SetVar": {
+					const varName =
+						typeof effRec.destination === "string"
+							? effRec.destination
+							: typeof effRec.var === "string"
+								? effRec.var
+								: typeof effRec.varName === "string"
+									? effRec.varName
+									: "";
+					if (!varName) break;
+					const rawVal = this.resolveV2Value(effRec.value ?? "", effRec.valueType ?? "value", host);
+					const op = typeof effRec.operator === "string" ? effRec.operator : "=";
+					if (op === "=") {
+						host.setChatVar(varName, rawVal);
+					} else {
+						const cur = toFiniteNumber(host.getChatVar(varName));
+						const rhs = toFiniteNumber(rawVal);
+						let next = cur;
+						if (op === "+=") next = cur + rhs;
+						else if (op === "-=") next = cur - rhs;
+						else if (op === "*=") next = cur * rhs;
+						else if (op === "/=") next = rhs !== 0 ? cur / rhs : cur;
+						else if (op === "%=") next = rhs !== 0 ? cur % rhs : cur;
+						host.setChatVar(varName, String(next));
+					}
+					break;
+				}
+
+				case "v2If":
+				case "v2IfAdvanced": {
+					const passed = this.evalV2Condition(effRec, host);
+					lastIfPassed = passed;
+
+					// Support nested `effects` array directly on the node
+					if (Array.isArray(effRec.effects)) {
+						if (passed) {
+							const sub = await this.executeEffectList(
+								effRec.effects as TriggerEffect[],
+								script,
+								scriptIndex,
+								mode,
+								allScripts,
+								host,
+								options,
+								result,
+								depth,
+							);
+							if (sub.brokeLoop) return sub;
+						} else if (Array.isArray(effRec.elseEffects)) {
+							const sub = await this.executeEffectList(
+								effRec.elseEffects as TriggerEffect[],
+								script,
+								scriptIndex,
+								mode,
+								allScripts,
+								host,
+								options,
+								result,
+								depth,
+							);
+							if (sub.brokeLoop) return sub;
+						}
+						break;
+					}
+
+					// Support explicit indexed jump (`targetIndex` / `jumpIndex`) when condition is false
+					const jumpTarget =
+						typeof effRec.jumpIndex === "number"
+							? effRec.jumpIndex
+							: typeof effRec.targetIndex === "number"
+								? effRec.targetIndex
+								: undefined;
+					if (!passed && jumpTarget !== undefined && jumpTarget > j) {
+						j = jumpTarget - 1;
+						break;
+					}
+
+					// Standard RisuAI V2 indent-based block execution
+					const parentIndent = this.getEffectIndent(eff);
+					const blockEnd = this.findV2BlockEnd(effects, j + 1, parentIndent);
+					if (!passed) {
+						j = blockEnd - 1;
+					}
+					break;
+				}
+
+				case "v2Else": {
+					const parentIndent = this.getEffectIndent(eff);
+					const blockEnd = this.findV2BlockEnd(effects, j + 1, parentIndent);
+					if (lastIfPassed === true) {
+						j = blockEnd - 1;
+					}
+					lastIfPassed = undefined;
+					break;
+				}
+
+				case "v2Loop":
+				case "v2LoopNTimes": {
+					const isNTimes = eff.type === "v2LoopNTimes" || effRec.value !== undefined || effRec.count !== undefined;
+					const requestedCount = isNTimes
+						? Math.max(
+								0,
+								Math.trunc(
+									toFiniteNumber(
+										this.resolveV2Value(effRec.value ?? effRec.count ?? "0", effRec.valueType ?? "value", host),
+									),
+								),
+							)
+						: this.maxLoopIterations;
+
+					let bodyEffects: TriggerEffect[];
+					let nextJ = j;
+					if (Array.isArray(effRec.effects)) {
+						bodyEffects = effRec.effects as TriggerEffect[];
+					} else {
+						const parentIndent = this.getEffectIndent(eff);
+						const blockEnd = this.findV2BlockEnd(effects, j + 1, parentIndent);
+						bodyEffects = effects.slice(j + 1, blockEnd) as TriggerEffect[];
+						nextJ = blockEnd - 1;
+					}
+
+					const cap = Math.min(requestedCount, this.maxLoopIterations);
+					let iter = 0;
+					for (; iter < cap; iter++) {
+						if (result.stopped) break;
+						// If conditional v2Loop (has source/condition), re-evaluate condition each iteration
+						if (!isNTimes && (effRec.condition !== undefined || effRec.source !== undefined)) {
+							if (!this.evalV2Condition(effRec, host)) break;
+						}
+						const sub = await this.executeEffectList(
+							bodyEffects,
+							script,
+							scriptIndex,
+							mode,
+							allScripts,
+							host,
+							options,
+							result,
+							depth,
+						);
+						if (sub.brokeLoop) break;
+					}
+					if ((isNTimes && requestedCount > this.maxLoopIterations) || (!isNTimes && iter >= this.maxLoopIterations)) {
+						result.warnings.push(
+							`Trigger "${script.comment || `#${scriptIndex}`}" v2Loop hit safety iteration cap (${this.maxLoopIterations}).`,
+						);
+					}
+					j = nextJ;
+					break;
+				}
+
+				case "v2ModifyChat": {
+					const idxStr = this.resolveV2Value(effRec.index ?? "-1", effRec.indexType ?? "value", host);
+					const content = this.resolveV2Value(effRec.value ?? "", effRec.valueType ?? "value", host);
+					host.setChat(Math.trunc(toFiniteNumber(idxStr)), content);
+					break;
+				}
+
+				case "v2AddChat": {
+					const role = typeof effRec.role === "string" ? effRec.role : "char";
+					const content = this.resolveV2Value(effRec.value ?? "", effRec.valueType ?? "value", host);
+					host.addChat(role, content);
+					break;
+				}
+
+				case "v2DeleteChat": {
+					const idxStr = this.resolveV2Value(effRec.index ?? "-1", effRec.indexType ?? "value", host);
+					host.removeChat(Math.trunc(toFiniteNumber(idxStr)));
+					break;
+				}
+
+				case "v2StopPromptSending": {
+					result.stopped = true;
+					host.stopChat?.();
+					break;
+				}
+
+				case "v2RunTrigger": {
+					if (depth >= this.maxRecursionDepth) {
+						result.warnings.push(`Trigger recursion depth limit (${this.maxRecursionDepth}) reached.`);
+						break;
+					}
+					const targetName = this.resolveV2Value(
+						effRec.target ?? effRec.value ?? "",
+						effRec.targetType ?? "value",
+						host,
+					).trim();
+					if (!targetName) break;
+					const targetIdx = allScripts.findIndex((s) => s.comment.trim() === targetName);
+					if (targetIdx !== -1) {
+						const targetScript = allScripts[targetIdx];
+						if (this.evaluateConditions(targetScript.conditions, host)) {
+							await this.executeEffects(targetScript, targetIdx, mode, allScripts, host, options, result, depth + 1);
+						}
+					}
+					break;
+				}
+
+				case "v2ConsoleLog": {
+					const msg = this.resolveV2Value(
+						effRec.source ?? effRec.value ?? "",
+						effRec.sourceType ?? effRec.valueType ?? "value",
+						host,
+					);
+					result.logs.push(msg);
+					host.log?.(msg);
+					break;
+				}
+
 				case "setvar": {
 					const varName = typeof eff.var === "string" ? eff.var : "";
 					if (!varName) break;
@@ -537,5 +840,20 @@ export class TriggerEngine {
 					break;
 			}
 		}
+
+		return { brokeLoop: false };
+	}
+
+	private async executeEffects(
+		script: TriggerScript,
+		scriptIndex: number,
+		mode: TriggerRunMode,
+		allScripts: readonly TriggerScript[],
+		host: TriggerRuntimeHost,
+		options: TriggerRunOptions,
+		result: TriggerRunResult,
+		depth: number,
+	): Promise<void> {
+		await this.executeEffectList(script.effect, script, scriptIndex, mode, allScripts, host, options, result, depth);
 	}
 }

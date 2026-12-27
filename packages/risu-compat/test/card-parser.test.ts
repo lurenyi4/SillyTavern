@@ -369,4 +369,41 @@ describe("Character Card parser & PNG writer", () => {
 		expect(bundle.assets.get("__asset:0")).toEqual(spriteBytes);
 		expect(bundle.assets.get("__asset:voice_intro")).toEqual(voiceBytes);
 	});
+
+	it("normalizes V2 extensions.risuai.emotions & additionalAssets into card.assets and preserves defaultVariables/backgroundHTML", () => {
+		const v2Card = JSON.stringify({
+			spec: "chara_card_v2",
+			spec_version: "2.0",
+			data: {
+				name: "Risu V2 Hero",
+				description: "Hero with V2 risuai assets",
+				extensions: {
+					risuai: {
+						emotions: [
+							["happy", "0"],
+							["sad", "__asset:1"],
+						],
+						additionalAssets: [
+							["bgm_town", "2", "mp3"],
+							["portrait", "https://example.com/p.webp"],
+						],
+						defaultVariables: "hp=100\nmp=50",
+						backgroundHTML: "<div class='bg'></div>",
+					},
+				},
+			},
+		});
+
+		const bundle = parseCharacterCard(v2Card);
+		expect(bundle.format).toBe("json-v2");
+		expect(bundle.card.assets).toEqual([
+			{ type: "emotion", name: "happy", uri: "__asset:0", ext: "png" },
+			{ type: "emotion", name: "sad", uri: "__asset:1", ext: "png" },
+			{ type: "x_risu_asset", name: "bgm_town", uri: "__asset:2", ext: "mp3" },
+			{ type: "x_risu_asset", name: "portrait", uri: "https://example.com/p.webp", ext: "webp" },
+		]);
+		const risuai = bundle.card.extensions.risuai as Record<string, unknown>;
+		expect(risuai.defaultVariables).toBe("hp=100\nmp=50");
+		expect(risuai.backgroundHTML).toBe("<div class='bg'></div>");
+	});
 });

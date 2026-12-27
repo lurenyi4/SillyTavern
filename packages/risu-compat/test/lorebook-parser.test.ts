@@ -137,4 +137,38 @@ describe("Lorebook / World Info parser & matcher", () => {
 		expect(recursive.dynamicEntries.map((e) => e.uid)).toEqual(["dyn-avalon", "dyn-sword"]);
 		expect(recursive.recursionPasses).toBe(1);
 	});
+
+	it("honors risu_fullWordMatching / fullWordMatching and risu_activationPercent / activationPercent", () => {
+		const book = parseLorebook([
+			{
+				uid: "fw-1",
+				key: "cat",
+				content: "Feline lore.",
+				risu_fullWordMatching: true,
+			},
+			{
+				uid: "prob-0",
+				key: "rare",
+				content: "Never activates at 0%.",
+				risu_activationPercent: 0,
+			},
+			{
+				uid: "prob-100",
+				key: "always-hit",
+				content: "Always activates at 100%.",
+				extentions: { risu_activationPercent: 100 },
+			},
+		]);
+
+		expect(book.entries[0].matchWholeWords).toBe(true);
+		expect(book.entries[1].probability).toBe(0);
+		expect(book.entries[2].probability).toBe(100);
+
+		// "concatenate" must NOT trigger full-word "cat", whereas "the cat sat" MUST trigger it
+		const noMatch = matchLorebookEntries(book.entries, ["concatenate rare always-hit"]);
+		expect(noMatch.dynamicEntries.map((e) => e.uid)).toEqual(["prob-100"]);
+
+		const wholeWordMatch = matchLorebookEntries(book.entries, ["the cat sat"]);
+		expect(wholeWordMatch.dynamicEntries.map((e) => e.uid)).toEqual(["fw-1"]);
+	});
 });

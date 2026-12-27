@@ -12,6 +12,12 @@ import {
 } from "@pi-sillytavern/core";
 import type { PromptTier } from "@pi-sillytavern/prompt-engine";
 
+export interface ScriptButton {
+	name: string;
+	visible: boolean;
+	[key: string]: unknown;
+}
+
 export interface SlashRunnerPromptInjection {
 	id: string;
 	position: "in_chat" | "none" | "before_prompt" | "after_prompt" | string;
@@ -65,6 +71,10 @@ export interface TavernRuntimeHost {
 	deleteLorebook(name: string): boolean;
 	getVariables(): ScopedVariables;
 	getRegexScripts(): RegexScript[];
+	setRegexScripts?(scripts: RegexScript[]): void;
+	isCharacterRegexEnabled?(): boolean;
+	getScriptButtons?(): ScriptButton[];
+	setScriptButtons?(buttons: ScriptButton[]): void;
 	getPromptInjections(): SlashRunnerPromptInjection[];
 	upsertPromptInjections(injections: SlashRunnerPromptInjection[]): void;
 	removePromptInjections(ids: string[]): void;
@@ -80,6 +90,8 @@ export interface InMemoryTavernHostOptions {
 	lorebooks?: Lorebook[];
 	variables?: Partial<ScopedVariables>;
 	regexScripts?: RegexScript[];
+	characterRegexEnabled?: boolean;
+	scriptButtons?: ScriptButton[];
 	eventBus?: EventBus;
 	userName?: string;
 	generate?: HostGenerateCallback;
@@ -100,7 +112,9 @@ export class InMemoryTavernHost implements TavernRuntimeHost {
 	private activePresetName?: string;
 	private readonly lorebooks = new Map<string, Lorebook>();
 	private readonly variables: ScopedVariables;
-	private readonly regexScripts: RegexScript[];
+	private regexScripts: RegexScript[];
+	private readonly characterRegexEnabled: boolean;
+	private scriptButtons: ScriptButton[];
 	private readonly promptInjections = new Map<string, SlashRunnerPromptInjection>();
 
 	constructor(options: InMemoryTavernHostOptions = {}) {
@@ -158,6 +172,8 @@ export class InMemoryTavernHost implements TavernRuntimeHost {
 		this.session.variables = this.variables.chat;
 
 		this.regexScripts = [...(options.regexScripts ?? [])];
+		this.characterRegexEnabled = options.characterRegexEnabled ?? true;
+		this.scriptButtons = [...(options.scriptButtons ?? [])];
 	}
 
 	getSession(): ChatSession {
@@ -209,6 +225,22 @@ export class InMemoryTavernHost implements TavernRuntimeHost {
 
 	getRegexScripts(): RegexScript[] {
 		return this.regexScripts;
+	}
+
+	setRegexScripts(scripts: RegexScript[]): void {
+		this.regexScripts = [...scripts];
+	}
+
+	isCharacterRegexEnabled(): boolean {
+		return this.characterRegexEnabled;
+	}
+
+	getScriptButtons(): ScriptButton[] {
+		return this.scriptButtons;
+	}
+
+	setScriptButtons(buttons: ScriptButton[]): void {
+		this.scriptButtons = [...buttons];
 	}
 
 	getPromptInjections(): SlashRunnerPromptInjection[] {

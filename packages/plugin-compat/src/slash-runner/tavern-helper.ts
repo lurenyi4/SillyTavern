@@ -6,12 +6,21 @@ import type {
 	MessageRole,
 	Preset,
 	RegexPlacement,
+	RegexScript,
 	VariableMap,
 	VariableScope,
 } from "@pi-sillytavern/core";
 import { applyRegexScripts, type CbsContext, evaluateCbs } from "@pi-sillytavern/risu-compat";
-import { cloneDeep, merge, unset } from "../prompt-template/lodash-lite.ts";
-import type { GenerateConfig, GenerateRawConfig, SlashRunnerPromptInjection, TavernRuntimeHost } from "./runtime.ts";
+import { evaluateEjs } from "../prompt-template/ejs-engine.ts";
+import { cloneDeep, isPlainObject, merge, unset } from "../prompt-template/lodash-lite.ts";
+import { expandVariableMacros } from "../prompt-template/variable-macros.ts";
+import type {
+	GenerateConfig,
+	GenerateRawConfig,
+	ScriptButton,
+	SlashRunnerPromptInjection,
+	TavernRuntimeHost,
+} from "./runtime.ts";
 
 /**
  * Standard JS-Slash-Runner / SillyTavern event constants.
@@ -28,6 +37,11 @@ export const tavern_events = Object.freeze({
 	GENERATION_ENDED: "generation_ended",
 	GENERATION_STOPPED: "generation_stopped",
 	GENERATION_AFTER_COMMANDS: "generation_after_commands",
+	JS_GENERATION_STARTED: "js_generation_started",
+	JS_STREAM_TOKEN_RECEIVED_FULLY: "js_stream_token_received_fully",
+	JS_STREAM_TOKEN_RECEIVED_INCREMENTALLY: "js_stream_token_received_incrementally",
+	JS_GENERATION_BEFORE_END: "js_generation_before_end",
+	JS_GENERATION_ENDED: "js_generation_ended",
 	WORLDINFO_UPDATED: "worldinfo_updated",
 	CHARACTER_EDITED: "character_edited",
 	VARIABLES_UPDATED: "variables_updated",
@@ -224,8 +238,14 @@ function parseSlashCommandArgs(
 export class TavernHelper {
 	private readonly host: TavernRuntimeHost;
 	private readonly eventListeners = new Map<string, RegisteredEventEntry[]>();
+	private readonly macroLikes: Array<{
+		key: string;
+		regex: RegExp;
+		replace: string | ((...args: string[]) => string);
+	}> = [];
 	private readonly detachBeforePromptBuild: () => void;
 	private messageIdCounter = 0;
+	private currentMessageIdOverride?: number;
 
 	constructor(host: TavernRuntimeHost) {
 		this.host = host;
@@ -253,6 +273,17 @@ export class TavernHelper {
 	getLastMessageId(): number {
 		const messages = this.host.getSession().messages;
 		return messages.length - 1;
+	}
+
+	getCurrentMessageId(): number {
+		if (this.currentMessageIdOverride !== undefined) {
+			return this.currentMessageIdOverride;
+		}
+		return this.getLastMessageId();
+	}
+
+	setCurrentMessageId(messageId: number | undefined): void {
+		this.currentMessageIdOverride = messageId;
 	}
 
 	getChatMessages(range?: number | string, options: GetChatMessagesOptions = {}): TavernChatMessage[] {
@@ -424,6 +455,72 @@ export class TavernHelper {
 		session.updatedAt = Date.now();
 	}
 
+	/**
+	 * Rotates chat messages in `[begin, end]` so that `middle` becomes the first element of the range.
+	 */
+	async rotateChatMessages(begin: number, middle: number, end: number): Promise<void> {
+		const session = this.host.getSession();
+		const len = session.messages.length;
+		if (len === 0) return;
+		const b = Math.max(0, Math.min(normalizeMessageIndex(begin, len), len - 1));
+		const e = Math.max(0, Math.min(normalizeMessageIndex(end, len), len - 1));
+		const m = Math.max(b, Math.min(normalizeMessageIndex(middle, len), e + 1));
+		if (b >= e || m <= b || m > e) return;
+
+		const slice = session.messages.slice(b, e + 1);
+		const pivot = m - b;
+		const rotated = [...slice.slice(pivot), ...slice.slice(0, pivot)];
+		session.messages.splice(b, slice.length, ...rotated);
+		session.updatedAt = Date.now();
+		await this.eventEmit(tavern_events.MESSAGE_UPDATED, b);
+	}
+
+	getTavernRegexes(option?: {
+		scope?: "all" | "global" | "character";
+		enable_state?: "all" | "enabled" | "disabled";
+	}): RegexScript[] {
+		const list = cloneDeep(this.host.getRegexScripts());
+		const enableState = option?.enable_state ?? "all";
+		if (enableState === "enabled") return list.filter((r) => !r.disabled);
+		if (enableState === "disabled") return list.filter((r) => r.disabled);
+		return list;
+	}
+
+	replaceTavernRegexes(regexes: RegexScript[], _option?: { scope?: string }): RegexScript[] {
+		const cloned = cloneDeep(regexes);
+		if (this.host.setRegexScripts) {
+			this.host.setRegexScripts(cloned);
+		} else {
+			const existing = this.host.getRegexScripts();
+			existing.splice(0, existing.length, ...cloned);
+		}
+		return cloneDeep(cloned);
+	}
+
+	updateTavernRegexesWith(
+		updater: ((regexes: RegexScript[]) => RegexScript[] | undefined) | ((regexes: RegexScript[]) => void),
+		option?: { scope?: string },
+	): RegexScript[] {
+		const working = this.getTavernRegexes();
+		const returned = updater(working);
+		const next = returned !== undefined ? returned : working;
+		return this.replaceTavernRegexes(next, option);
+	}
+
+	isCharacterTavernRegexesEnabled(): boolean {
+		return this.host.isCharacterRegexEnabled ? this.host.isCharacterRegexEnabled() : true;
+	}
+
+	getScriptButtons(): ScriptButton[] {
+		return cloneDeep(this.host.getScriptButtons ? this.host.getScriptButtons() : []);
+	}
+
+	replaceScriptButtons(buttons: ScriptButton[]): ScriptButton[] {
+		const cloned = cloneDeep(buttons);
+		this.host.setScriptButtons?.(cloned);
+		return cloneDeep(cloned);
+	}
+
 	formatAsTavernRegexedString(
 		text: string,
 		placement: RegexPlacement | number,
@@ -499,6 +596,85 @@ export class TavernHelper {
 
 	getVariables(option: VariableOption = {}): VariableMap {
 		const { bag } = this.resolveVariableBag(option);
+		return cloneDeep(bag);
+	}
+
+	/**
+	 * Merges all variable scopes in ascending priority:
+	 * `global < character < preset < chat < cumulative message[0..N]`.
+	 */
+	getAllVariables(option?: { message_id?: number | "latest" }): VariableMap {
+		const vars = this.host.getVariables();
+		const merged: VariableMap = {};
+		merge(merged, vars.global, vars.character, vars.preset, vars.chat);
+
+		const messages = this.host.getSession().messages;
+		if (messages.length > 0) {
+			const endIdx =
+				option?.message_id === undefined || option.message_id === "latest"
+					? messages.length - 1
+					: Math.min(normalizeMessageIndex(option.message_id, messages.length), messages.length - 1);
+			for (let i = 0; i <= endIdx; i++) {
+				const msgVars = messages[i]?.variables;
+				if (msgVars && isPlainObject(msgVars)) {
+					merge(merged, msgVars);
+				}
+			}
+		} else if (isPlainObject(vars.message)) {
+			merge(merged, vars.message);
+		}
+
+		return cloneDeep(merged);
+	}
+
+	private getCumulativeMessageVariables(messageId?: number | "latest"): VariableMap {
+		const messages = this.host.getSession().messages;
+		if (messages.length === 0) {
+			return cloneDeep(this.host.getVariables().message);
+		}
+		const endIdx =
+			messageId === undefined || messageId === "latest"
+				? messages.length - 1
+				: Math.min(normalizeMessageIndex(messageId, messages.length), messages.length - 1);
+		const cumulative: VariableMap = {};
+		for (let i = 0; i <= endIdx; i++) {
+			const msgVars = messages[i]?.variables;
+			if (msgVars && isPlainObject(msgVars)) {
+				merge(cumulative, msgVars);
+			}
+		}
+		return cumulative;
+	}
+
+	/**
+	 * Inserts only missing keys into the target scope without overwriting existing values.
+	 */
+	insertVariables(vars: VariableMap, option: VariableOption = {}): VariableMap {
+		const { scope, bag } = this.resolveVariableBag(option);
+		const insertMissing = (target: VariableMap, source: VariableMap): boolean => {
+			let changed = false;
+			for (const [k, v] of Object.entries(source)) {
+				if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+				if (!Object.hasOwn(target, k) || target[k] === undefined) {
+					target[k] = cloneDeep(v);
+					changed = true;
+				} else if (isPlainObject(target[k]) && isPlainObject(v)) {
+					if (insertMissing(target[k] as VariableMap, v)) {
+						changed = true;
+					}
+				}
+			}
+			return changed;
+		};
+
+		if (insertMissing(bag, vars)) {
+			void this.host.eventBus.emit("VARIABLES_UPDATED", {
+				sessionId: this.host.getSession().id,
+				scope,
+				patch: cloneDeep(vars),
+				variables: this.host.getVariables(),
+			});
+		}
 		return cloneDeep(bag);
 	}
 
@@ -588,6 +764,50 @@ export class TavernHelper {
 		});
 		void this.eventEmit(tavern_events.WORLDINFO_UPDATED, name);
 		return cloneDeep(cloned);
+	}
+
+	createWorldbook(name: string, entries: LorebookEntry[] = []): boolean {
+		if (this.host.getLorebook(name)) {
+			return false;
+		}
+		this.createOrReplaceWorldbook(name, entries);
+		return true;
+	}
+
+	deleteWorldbook(name: string): boolean {
+		const deleted = this.host.deleteLorebook(name);
+		if (deleted) {
+			void this.eventEmit(tavern_events.WORLDINFO_UPDATED, name);
+		}
+		return deleted;
+	}
+
+	replaceWorldbook(name: string, entries: LorebookEntry[]): LorebookEntry[] {
+		return this.createOrReplaceWorldbook(name, entries);
+	}
+
+	createWorldbookEntries(name: string, entries: Array<Partial<LorebookEntry>>): LorebookEntry[] {
+		return this.createLorebookEntries(name, entries);
+	}
+
+	deleteWorldbookEntries(
+		name: string,
+		predicateOrUids: string[] | ((entry: LorebookEntry) => boolean),
+	): { worldbook: LorebookEntry[]; delete_occurred: boolean } {
+		if (typeof predicateOrUids === "function") {
+			let deleteOccurred = false;
+			const worldbook = this.updateWorldbookWith(name, (current) =>
+				current.filter((entry) => {
+					if (predicateOrUids(entry)) {
+						deleteOccurred = true;
+						return false;
+					}
+					return true;
+				}),
+			);
+			return { worldbook, delete_occurred: deleteOccurred };
+		}
+		return this.deleteLorebookEntries(name, predicateOrUids);
 	}
 
 	updateWorldbookWith(
@@ -819,18 +1039,76 @@ export class TavernHelper {
 		};
 	}
 
+	registerMacroLike(regex: RegExp | string, replace: string | ((...args: string[]) => string)): () => void {
+		const compiled =
+			typeof regex === "string"
+				? new RegExp(regex, "g")
+				: new RegExp(regex.source, regex.flags.includes("g") ? regex.flags : `${regex.flags}g`);
+		const key = typeof regex === "string" ? regex : `${regex.source}/${regex.flags}`;
+		this.unregisterMacroLike(regex);
+		this.macroLikes.push({ key, regex: compiled, replace });
+		return () => {
+			this.unregisterMacroLike(regex);
+		};
+	}
+
+	unregisterMacroLike(regex: RegExp | string): boolean {
+		const key = typeof regex === "string" ? regex : `${regex.source}/${regex.flags}`;
+		const before = this.macroLikes.length;
+		for (let i = this.macroLikes.length - 1; i >= 0; i--) {
+			if (this.macroLikes[i].key === key) {
+				this.macroLikes.splice(i, 1);
+			}
+		}
+		return this.macroLikes.length < before;
+	}
+
 	/**
 	 * Exact JS-Slash-Runner method name (`substitudeMacros`).
 	 */
 	substitudeMacros(text: string): string {
-		const preExpanded = String(text ?? "").replace(/\{\{\s*lastMessageId\s*\}\}/gi, String(this.getLastMessageId()));
-		const result = evaluateCbs(preExpanded, this.buildCbsContext());
+		let expanded = String(text ?? "").replace(/\{\{\s*lastMessageId\s*\}\}/gi, String(this.getLastMessageId()));
+		// Expand MVU & JS-Slash-Runner scoped variable macros first
+		expanded = expandVariableMacros(expanded, this.host.getVariables(), {
+			messageVariables: this.getCumulativeMessageVariables("latest"),
+		}).text;
+		// Apply custom macro-likes registered via registerMacroLike
+		for (const ml of this.macroLikes) {
+			ml.regex.lastIndex = 0;
+			if (typeof ml.replace === "function") {
+				expanded = expanded.replace(ml.regex, (...args: unknown[]) =>
+					(ml.replace as (...a: string[]) => string)(...args.filter((a): a is string => typeof a === "string")),
+				);
+			} else {
+				expanded = expanded.replace(ml.regex, ml.replace);
+			}
+		}
+		const result = evaluateCbs(expanded, this.buildCbsContext());
 		return result.text;
 	}
 
 	/** Alias with corrected spelling. */
 	substituteMacros(text: string): string {
 		return this.substitudeMacros(text);
+	}
+
+	/** Alias returning the final piped result of `triggerSlash`. */
+	async triggerSlashWithResult(command: string): Promise<string> {
+		return this.triggerSlash(command);
+	}
+
+	/** Evaluates an EJS template against the current TavernRuntimeHost state. */
+	async evalEjsTemplate(template: string, extraGlobals?: Record<string, unknown>): Promise<string> {
+		const res = await evaluateEjs(String(template ?? ""), {
+			variables: this.host.getVariables(),
+			character: this.host.getActiveCharacter(),
+			lorebooks: this.host.getLorebooks(),
+			messages: this.host.getSession().messages,
+			chatId: this.host.getSession().id,
+			userName: this.host.userName,
+			globals: extraGlobals,
+		});
+		return res.output;
 	}
 
 	/**
@@ -874,6 +1152,8 @@ export class TavernHelper {
 				send: new Set(["role", "name"]),
 				inject: new Set(["id", "role", "position", "depth", "scan"]),
 				flushinject: new Set(["id"]),
+				"event-emit": new Set(),
+				ejs: new Set(),
 			};
 			const { named, positional } = parseSlashCommandArgs(rawArgs, allowedNamedMap[cmdName]);
 			const expandedPositional = positional ? expandMacrosWithPipe(positional) : "";
@@ -975,6 +1255,36 @@ export class TavernHelper {
 					pipeValue = "";
 					break;
 				}
+				case "event-emit": {
+					const rawEmitArgs = expandedPositional.trim();
+					if (rawEmitArgs) {
+						const parts = rawEmitArgs.split(/\s+/);
+						const eventName = parts[0];
+						const extraArgs = parts.slice(1).map((tok) => {
+							try {
+								return JSON.parse(tok) as unknown;
+							} catch {
+								return tok;
+							}
+						});
+						await this.eventEmit(eventName, ...extraArgs);
+					}
+					break;
+				}
+				case "ejs": {
+					const templateInput = positional ? positional.replace(/\{\{\s*pipe\s*\}\}/gi, pipeValue) : pipeValue;
+					const ejsRes = await evaluateEjs(templateInput, {
+						variables: this.host.getVariables(),
+						character: this.host.getActiveCharacter(),
+						lorebooks: this.host.getLorebooks(),
+						messages: this.host.getSession().messages,
+						chatId: this.host.getSession().id,
+						userName: this.host.userName,
+						globals: { pipe: pipeValue },
+					});
+					pipeValue = ejsRes.output;
+					break;
+				}
 				default:
 					throw new Error(`Unsupported slash command: /${cmdName}`);
 			}
@@ -991,8 +1301,15 @@ export class TavernHelper {
 		}
 		await this.eventEmit(tavern_events.GENERATION_AFTER_COMMANDS, config);
 		await this.eventEmit(tavern_events.GENERATION_STARTED, config);
+		await this.eventEmit(tavern_events.JS_GENERATION_STARTED, config);
 		const output = await this.host.generate(config, "normal");
+		if (config.should_stream && output.length > 0) {
+			await this.eventEmit(tavern_events.JS_STREAM_TOKEN_RECEIVED_INCREMENTALLY, output);
+			await this.eventEmit(tavern_events.JS_STREAM_TOKEN_RECEIVED_FULLY, output);
+		}
+		await this.eventEmit(tavern_events.JS_GENERATION_BEFORE_END, output);
 		await this.eventEmit(tavern_events.GENERATION_ENDED, output);
+		await this.eventEmit(tavern_events.JS_GENERATION_ENDED, output);
 		return output;
 	}
 
@@ -1001,8 +1318,15 @@ export class TavernHelper {
 			throw new Error("TavernRuntimeHost does not provide a generate callback");
 		}
 		await this.eventEmit(tavern_events.GENERATION_STARTED, config);
+		await this.eventEmit(tavern_events.JS_GENERATION_STARTED, config);
 		const output = await this.host.generate(config, "raw");
+		if (config.should_stream && output.length > 0) {
+			await this.eventEmit(tavern_events.JS_STREAM_TOKEN_RECEIVED_INCREMENTALLY, output);
+			await this.eventEmit(tavern_events.JS_STREAM_TOKEN_RECEIVED_FULLY, output);
+		}
+		await this.eventEmit(tavern_events.JS_GENERATION_BEFORE_END, output);
 		await this.eventEmit(tavern_events.GENERATION_ENDED, output);
+		await this.eventEmit(tavern_events.JS_GENERATION_ENDED, output);
 		return output;
 	}
 }

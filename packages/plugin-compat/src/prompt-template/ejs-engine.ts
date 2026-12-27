@@ -1,15 +1,251 @@
 import vm from "node:vm";
 import {
 	type CharacterCard,
+	type ChatMessage,
 	createScopedVariables,
 	type Lorebook,
 	type MessageRole,
 	type ScopedVariables,
 	VARIABLE_SCOPE_ORDER,
+	type VariableMap,
 	type VariableScope,
 } from "@pi-sillytavern/core";
 import type { PromptTier } from "@pi-sillytavern/prompt-engine";
-import { lodashLite, get as pathGet, has as pathHas, set as pathSet } from "./lodash-lite.ts";
+import {
+	cloneDeep,
+	lodashLite,
+	merge,
+	get as pathGet,
+	has as pathHas,
+	set as pathSet,
+	unset as pathUnset,
+} from "./lodash-lite.ts";
+
+export interface JsonPatchOperation {
+	op: "add" | "remove" | "replace" | "move" | "copy" | "test";
+	path: string;
+	value?: unknown;
+	from?: string;
+}
+
+const FORBIDDEN_PATCH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function parseJsonPointer(pointer: string): string[] {
+	if (pointer === "" || pointer === "/") return [];
+	if (!pointer.startsWith("/")) {
+		throw new Error(`Invalid JSON Pointer "${pointer}": must start with "/"`);
+	}
+	const parts = pointer
+		.slice(1)
+		.split("/")
+		.map((part) => part.replace(/~1/g, "/").replace(/~0/g, "~"));
+	for (const seg of parts) {
+		if (FORBIDDEN_PATCH_KEYS.has(seg)) {
+			throw new Error(`Forbidden JSON Pointer segment: "${seg}"`);
+		}
+	}
+	return parts;
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
+	if (Array.isArray(a) !== Array.isArray(b)) return false;
+	if (Array.isArray(a) && Array.isArray(b)) {
+		if (a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i++) {
+			if (!deepEqual(a[i], b[i])) return false;
+		}
+		return true;
+	}
+	const keysA = Object.keys(a as Record<string, unknown>);
+	const keysB = Object.keys(b as Record<string, unknown>);
+	if (keysA.length !== keysB.length) return false;
+	for (const k of keysA) {
+		if (!Object.hasOwn(b as object, k)) return false;
+		if (!deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])) return false;
+	}
+	return true;
+}
+
+function resolvePointerParent(root: unknown, segments: string[]): { parent: unknown; key: string } {
+	let current: unknown = root;
+	for (let i = 0; i < segments.length - 1; i++) {
+		const seg = segments[i];
+		if (current === null || typeof current !== "object") {
+			throw new Error(`Cannot traverse path segment "${seg}" on non-object`);
+		}
+		if (Array.isArray(current)) {
+			const idx = Number.parseInt(seg, 10);
+			if (!Number.isInteger(idx) || idx < 0 || idx >= current.length) {
+				throw new Error(`Array index out of bounds: "${seg}"`);
+			}
+			current = current[idx];
+		} else {
+			if (!Object.hasOwn(current, seg)) {
+				throw new Error(`Path segment "${seg}" does not exist`);
+			}
+			current = (current as Record<string, unknown>)[seg];
+		}
+	}
+	return { parent: current, key: segments[segments.length - 1] };
+}
+
+function getByPointer(root: unknown, pointer: string): unknown {
+	const segments = parseJsonPointer(pointer);
+	if (segments.length === 0) return root;
+	const { parent, key } = resolvePointerParent(root, segments);
+	if (parent === null || typeof parent !== "object") {
+		throw new Error(`Cannot read "${key}" from non-object`);
+	}
+	if (Array.isArray(parent)) {
+		const idx = Number.parseInt(key, 10);
+		if (!Number.isInteger(idx) || idx < 0 || idx >= parent.length) {
+			throw new Error(`Array index out of bounds: "${key}"`);
+		}
+		return parent[idx];
+	}
+	if (!Object.hasOwn(parent, key)) {
+		throw new Error(`Path "${pointer}" does not exist`);
+	}
+	return (parent as Record<string, unknown>)[key];
+}
+
+/**
+ * Minimal, safe RFC 6902 JSON Patch implementation supporting `add`, `replace`, `remove`, `move`, `copy`, `test`.
+ * Operates on a deep clone so failed `test` operations never leave partial mutations.
+ */
+export function jsonPatch<T>(target: T, operations: readonly JsonPatchOperation[]): T {
+	let doc: unknown = cloneDeep(target);
+	if (!Array.isArray(operations)) {
+		return doc as T;
+	}
+
+	const applyAdd = (pointer: string, val: unknown): void => {
+		const segments = parseJsonPointer(pointer);
+		if (segments.length === 0) {
+			doc = cloneDeep(val);
+			return;
+		}
+		const { parent, key } = resolvePointerParent(doc, segments);
+		if (Array.isArray(parent)) {
+			if (key === "-") {
+				parent.push(cloneDeep(val));
+			} else {
+				const idx = Number.parseInt(key, 10);
+				if (!Number.isInteger(idx) || idx < 0 || idx > parent.length) {
+					throw new Error(`Invalid array index "${key}" for add`);
+				}
+				parent.splice(idx, 0, cloneDeep(val));
+			}
+		} else if (parent !== null && typeof parent === "object") {
+			(parent as Record<string, unknown>)[key] = cloneDeep(val);
+		} else {
+			throw new Error(`Cannot add "${key}" on non-object`);
+		}
+	};
+
+	const applyRemove = (pointer: string): unknown => {
+		const segments = parseJsonPointer(pointer);
+		if (segments.length === 0) {
+			const prev = doc;
+			doc = undefined;
+			return prev;
+		}
+		const { parent, key } = resolvePointerParent(doc, segments);
+		if (Array.isArray(parent)) {
+			const idx = Number.parseInt(key, 10);
+			if (!Number.isInteger(idx) || idx < 0 || idx >= parent.length) {
+				throw new Error(`Invalid array index "${key}" for remove`);
+			}
+			return parent.splice(idx, 1)[0];
+		}
+		if (parent !== null && typeof parent === "object") {
+			if (!Object.hasOwn(parent, key)) {
+				throw new Error(`Cannot remove missing path "${pointer}"`);
+			}
+			const prev = (parent as Record<string, unknown>)[key];
+			delete (parent as Record<string, unknown>)[key];
+			return prev;
+		}
+		throw new Error(`Cannot remove "${key}" from non-object`);
+	};
+
+	for (const op of operations) {
+		switch (op.op) {
+			case "add":
+				applyAdd(op.path, op.value);
+				break;
+			case "remove":
+				applyRemove(op.path);
+				break;
+			case "replace": {
+				const segments = parseJsonPointer(op.path);
+				if (segments.length === 0) {
+					doc = cloneDeep(op.value);
+				} else {
+					const { parent, key } = resolvePointerParent(doc, segments);
+					if (Array.isArray(parent)) {
+						const idx = Number.parseInt(key, 10);
+						if (!Number.isInteger(idx) || idx < 0 || idx >= parent.length) {
+							throw new Error(`Invalid array index "${key}" for replace`);
+						}
+						parent[idx] = cloneDeep(op.value);
+					} else if (parent !== null && typeof parent === "object") {
+						if (!Object.hasOwn(parent, key)) {
+							throw new Error(`Cannot replace missing path "${op.path}"`);
+						}
+						(parent as Record<string, unknown>)[key] = cloneDeep(op.value);
+					} else {
+						throw new Error(`Cannot replace "${key}" on non-object`);
+					}
+				}
+				break;
+			}
+			case "move": {
+				if (typeof op.from !== "string") throw new Error('JSON Patch "move" requires "from"');
+				const moved = applyRemove(op.from);
+				applyAdd(op.path, moved);
+				break;
+			}
+			case "copy": {
+				if (typeof op.from !== "string") throw new Error('JSON Patch "copy" requires "from"');
+				const copied = getByPointer(doc, op.from);
+				applyAdd(op.path, copied);
+				break;
+			}
+			case "test": {
+				const actual = getByPointer(doc, op.path);
+				if (!deepEqual(actual, op.value)) {
+					throw new Error(`JSON Patch "test" failed at "${op.path}"`);
+				}
+				break;
+			}
+			default:
+				throw new Error(`Unsupported JSON Patch operation: "${String((op as { op?: unknown }).op)}"`);
+		}
+	}
+
+	return doc as T;
+}
+
+/**
+ * Safe JSON parser (strips optional fenced ```json blocks and returns `fallback` on invalid JSON).
+ */
+export function parseJSON<T = unknown>(input: unknown, fallback?: T): T | undefined {
+	if (typeof input !== "string") {
+		return input === undefined ? fallback : (input as T);
+	}
+	const trimmed = input.trim();
+	if (!trimmed) return fallback;
+	const fenced = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(trimmed);
+	const body = fenced ? fenced[1].trim() : trimmed;
+	try {
+		return JSON.parse(body) as T;
+	} catch {
+		return fallback;
+	}
+}
 
 export interface TemplatePromptInjection {
 	id: string;
@@ -45,6 +281,10 @@ export interface EjsEvalContext {
 	character?: CharacterCard;
 	lorebooks?: Lorebook[];
 	userName?: string;
+	/** Optional chat session identifier exposed as `chatId`. */
+	chatId?: string;
+	/** Optional chat message history exposed via `getChatMessage` / `getChatMessages` / `last*Message*`. */
+	messages?: readonly ChatMessage[];
 	/** Extra read-only globals exposed into the template scope. */
 	globals?: Record<string, unknown>;
 	/** Shared injection sink across multiple template evaluations in a single compile pass. */
@@ -432,6 +672,73 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 		return value;
 	};
 
+	const incvar = (path: string, amount = 1, options?: SetVarOptions): number => {
+		const scope: VariableScope = options?.scope ?? "chat";
+		accessedScopes.add(scope);
+		mutatedScopes.add(scope);
+		const cur = Number(pathGet(variables[scope], path) ?? 0);
+		const delta = Number(amount);
+		const next = (Number.isFinite(cur) ? cur : 0) + (Number.isFinite(delta) ? delta : 1);
+		pathSet(variables[scope], path, next);
+		return next;
+	};
+
+	const decvar = (path: string, amount = 1, options?: SetVarOptions): number => {
+		return incvar(path, -Number(amount), options);
+	};
+
+	const delvar = (path: string, options?: SetVarOptions): boolean => {
+		const scope: VariableScope = options?.scope ?? "chat";
+		mutatedScopes.add(scope);
+		return pathUnset(variables[scope], path);
+	};
+
+	const insvar = (path: string, value: unknown, options?: SetVarOptions): unknown => {
+		const scope: VariableScope = options?.scope ?? "chat";
+		accessedScopes.add(scope);
+		if (pathHas(variables[scope], path)) {
+			return pathGet(variables[scope], path);
+		}
+		mutatedScopes.add(scope);
+		pathSet(variables[scope], path, value);
+		return value;
+	};
+
+	const patchVariables = (operations: readonly JsonPatchOperation[], options?: SetVarOptions): VariableMap => {
+		const scope: VariableScope = options?.scope ?? "chat";
+		accessedScopes.add(scope);
+		mutatedScopes.add(scope);
+		const patched = jsonPatch(variables[scope], operations);
+		// Update scope bag in place so references remain synchronized
+		for (const k of Object.keys(variables[scope])) {
+			delete variables[scope][k];
+		}
+		Object.assign(variables[scope], patched);
+		return cloneDeep(variables[scope]);
+	};
+
+	// Scope-specific aliases (*LocalVar -> chat, *GlobalVar -> global, *MessageVar -> message)
+	const getLocalVar = (path: string, defaults?: unknown) => getvar(path, { scope: "chat", defaults });
+	const setLocalVar = (path: string, value: unknown) => setvar(path, value, { scope: "chat" });
+	const incLocalVar = (path: string, amount = 1) => incvar(path, amount, { scope: "chat" });
+	const decLocalVar = (path: string, amount = 1) => decvar(path, amount, { scope: "chat" });
+	const delLocalVar = (path: string) => delvar(path, { scope: "chat" });
+	const insLocalVar = (path: string, value: unknown) => insvar(path, value, { scope: "chat" });
+
+	const getGlobalVar = (path: string, defaults?: unknown) => getvar(path, { scope: "global", defaults });
+	const setGlobalVar = (path: string, value: unknown) => setvar(path, value, { scope: "global" });
+	const incGlobalVar = (path: string, amount = 1) => incvar(path, amount, { scope: "global" });
+	const decGlobalVar = (path: string, amount = 1) => decvar(path, amount, { scope: "global" });
+	const delGlobalVar = (path: string) => delvar(path, { scope: "global" });
+	const insGlobalVar = (path: string, value: unknown) => insvar(path, value, { scope: "global" });
+
+	const getMessageVar = (path: string, defaults?: unknown) => getvar(path, { scope: "message", defaults });
+	const setMessageVar = (path: string, value: unknown) => setvar(path, value, { scope: "message" });
+	const incMessageVar = (path: string, amount = 1) => incvar(path, amount, { scope: "message" });
+	const decMessageVar = (path: string, amount = 1) => decvar(path, amount, { scope: "message" });
+	const delMessageVar = (path: string) => delvar(path, { scope: "message" });
+	const insMessageVar = (path: string, value: unknown) => insvar(path, value, { scope: "message" });
+
 	const variablesProxy = new Proxy<Record<string, unknown>>(
 		{},
 		{
@@ -555,20 +862,207 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 		return [...(sharedInjections ?? localInjections)];
 	};
 
+	const hasPromptsInjected = (id?: string): boolean => {
+		const list = sharedInjections ?? localInjections;
+		if (id === undefined) return list.length > 0;
+		return list.some((item) => item.id === id);
+	};
+
+	const activateWorldInfo = (lorebookName: string, entryNameOrUid: string, options?: InjectPromptOptions): string => {
+		const content = getwi(lorebookName, entryNameOrUid);
+		if (content) {
+			injectPrompt(content, {
+				id: options?.id ?? `wi-${lorebookName}-${entryNameOrUid}`,
+				role: options?.role ?? "system",
+				position: options?.position ?? "in_chat",
+				depth: options?.depth ?? 0,
+				order: options?.order ?? 100,
+				tier: 2,
+			});
+		}
+		return content;
+	};
+
+	const messages = context.messages ?? [];
+	const formatChatMsg = (msg: ChatMessage, index: number) => ({
+		message_id: index,
+		id: msg.id,
+		role: msg.role,
+		name: msg.name ?? (msg.role === "user" ? (context.userName ?? "User") : (context.character?.name ?? "")),
+		mes: msg.content,
+		message: msg.content,
+		is_user: msg.role === "user",
+		is_system: msg.role === "system",
+		is_hidden: Boolean(msg.isHidden),
+		variables: cloneDeep(msg.variables ?? {}),
+	});
+
+	const getChatMessage = (index: number) => {
+		if (messages.length === 0) return undefined;
+		const resolved = index < 0 ? messages.length + index : index;
+		if (resolved < 0 || resolved >= messages.length) return undefined;
+		return formatChatMsg(messages[resolved], resolved);
+	};
+
+	const getChatMessages = (start?: number, end?: number) => {
+		if (messages.length === 0) return [];
+		let s = start === undefined ? 0 : start < 0 ? messages.length + start : start;
+		let e = end === undefined ? messages.length - 1 : end < 0 ? messages.length + end : end;
+		s = Math.max(0, Math.min(s, messages.length - 1));
+		e = Math.max(0, Math.min(e, messages.length - 1));
+		if (s > e) return [];
+		const out = [];
+		for (let i = s; i <= e; i++) {
+			out.push(formatChatMsg(messages[i], i));
+		}
+		return out;
+	};
+
+	let lastUserMessage = "";
+	let lastUserMessageId = -1;
+	let lastCharMessage = "";
+	let lastCharMessageId = -1;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i];
+		if (lastUserMessageId === -1 && m.role === "user") {
+			lastUserMessage = m.content;
+			lastUserMessageId = i;
+		}
+		if (lastCharMessageId === -1 && m.role === "assistant") {
+			lastCharMessage = m.content;
+			lastCharMessageId = i;
+		}
+		if (lastUserMessageId !== -1 && lastCharMessageId !== -1) break;
+	}
+	const lastMessageId = messages.length - 1;
+
+	const userName = context.userName ?? "User";
+	const charName = context.character?.name ?? "";
+	const chatId = context.chatId ?? "";
+	const characterId = context.character?.id ?? "";
+
+	// Read-only filtered SillyTavern proxy (never exposes $/jQuery or allows writes)
+	const createReadOnlyProxy = <T extends object>(obj: T): T =>
+		new Proxy(obj, {
+			get(target, prop, receiver) {
+				if (prop === "$" || prop === "jQuery" || prop === "window" || prop === "document") {
+					return undefined;
+				}
+				const val = Reflect.get(target, prop, receiver);
+				if (val !== null && typeof val === "object") {
+					return createReadOnlyProxy(val as object);
+				}
+				return val;
+			},
+			set() {
+				return false;
+			},
+			deleteProperty() {
+				return false;
+			},
+			defineProperty() {
+				return false;
+			},
+		});
+
+	const sillyTavernContextSnapshot = {
+		name1: userName,
+		name2: charName,
+		chatId,
+		characterId,
+		chat: messages.map((m, i) => formatChatMsg(m, i)),
+		characters: context.character ? [cloneDeep(context.character)] : [],
+		chatMetadata: {
+			variables: cloneDeep(variables.chat),
+		},
+	};
+
+	const sillyTavernProxy = createReadOnlyProxy({
+		getContext: () => createReadOnlyProxy(sillyTavernContextSnapshot),
+	});
+
+	let vmContextRef: vm.Context | undefined;
+
+	const define = (name: string, value: unknown): unknown => {
+		const key = String(name ?? "").trim();
+		if (key && !FORBIDDEN_PATCH_KEYS.has(key) && vmContextRef) {
+			(vmContextRef as Record<string, unknown>)[key] = value;
+		}
+		return value;
+	};
+
+	const evalTemplate = async (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
+		const res = await evaluateEjs(String(nestedTemplate ?? ""), {
+			...context,
+			variables,
+			injections: sharedInjections ?? localInjections,
+			globals: {
+				...(context.globals ?? {}),
+				...(extraGlobals ?? {}),
+			},
+		});
+		for (const s of res.accessedScopes) accessedScopes.add(s);
+		for (const s of res.mutatedScopes) mutatedScopes.add(s);
+		return res.output;
+	};
+
 	const sandboxGlobals: Record<string, unknown> = {
 		__escape: escapeHtml,
 		__raw: rawOutput,
 		getvar,
 		setvar,
+		incvar,
+		decvar,
+		delvar,
+		insvar,
+		patchVariables,
+		jsonPatch,
+		parseJSON,
+		getLocalVar,
+		setLocalVar,
+		incLocalVar,
+		decLocalVar,
+		delLocalVar,
+		insLocalVar,
+		getGlobalVar,
+		setGlobalVar,
+		incGlobalVar,
+		decGlobalVar,
+		delGlobalVar,
+		insGlobalVar,
+		getMessageVar,
+		setMessageVar,
+		incMessageVar,
+		decMessageVar,
+		delMessageVar,
+		insMessageVar,
 		variables: variablesProxy,
 		getwi,
+		activewi: activateWorldInfo,
+		activateWorldInfo,
 		getchar,
+		getChatMessage,
+		getChatMessages,
 		injectPrompt,
 		getPromptsInjected,
+		hasPromptsInjected,
+		define,
+		evalTemplate,
 		matchKeys,
 		_: lodashLite,
-		user: context.userName ?? "User",
-		char: context.character?.name ?? "",
+		user: userName,
+		userName,
+		char: charName,
+		charName,
+		assistantName: charName,
+		chatId,
+		characterId,
+		lastUserMessage,
+		lastUserMessageId,
+		lastCharMessage,
+		lastCharMessageId,
+		lastMessageId,
+		SillyTavern: sillyTavernProxy,
 		// Safe standard JS globals
 		Math,
 		Date,
@@ -597,6 +1091,7 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 	const vmContext = vm.createContext(sandboxGlobals, {
 		codeGeneration: { strings: false, wasm: false },
 	});
+	vmContextRef = vmContext;
 
 	return {
 		vmContext,
@@ -697,3 +1192,40 @@ export async function evaluateTemplateExpression(
 		usedDynamicFeatures,
 	};
 }
+
+/**
+ * Merges all scopes in `ScopedVariables` into a single plain object (`global < character < preset < chat < message`).
+ */
+export function allVariables(variables?: ScopedVariables): VariableMap {
+	if (!variables) return {};
+	const merged: VariableMap = {};
+	for (const scope of VARIABLE_SCOPE_ORDER) {
+		merge(merged, variables[scope]);
+	}
+	return merged;
+}
+
+/**
+ * Shared `EjsTemplate` facade matching ST-Prompt-Template conventions.
+ */
+export const EjsTemplate = Object.freeze({
+	async evalTemplate(template: string, context: EjsEvalContext = {}): Promise<string> {
+		const res = await evaluateEjs(template, context);
+		return res.output;
+	},
+	prepareContext(context: EjsEvalContext = {}): EjsEvalContext {
+		return {
+			...context,
+			variables: context.variables ?? createScopedVariables(),
+			lorebooks: context.lorebooks ?? [],
+			messages: context.messages ?? [],
+			userName: context.userName ?? "User",
+		};
+	},
+	allVariables,
+	parseJSON,
+	jsonPatch,
+	containsEjsTags,
+	evaluateEjs,
+	evaluateExpression: evaluateTemplateExpression,
+});

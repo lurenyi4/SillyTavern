@@ -40,11 +40,14 @@ export {
 } from "./preset-parser.ts";
 export {
 	type ApplyRegexOptions,
+	type ApplyRegexWithMetadataResult,
 	applyRegexScripts,
+	applyRegexScriptsWithMetadata,
 	normalizeRegexScripts,
 	normalizeRisuScript,
 	normalizeSillyTavernRegexScript,
 	type RawSillyTavernRegexScript,
+	type RegexSideEffects,
 	type RegexStage,
 	type RisuCustomScript,
 } from "./regex-engine.ts";
@@ -53,6 +56,8 @@ export {
 	isRisumBuffer,
 	type ParsedRisumModule,
 	parseRisum,
+	parseRisumModuleJson,
+	parseRisumOrModuleJson,
 	type RisuModule,
 } from "./risum-parser.ts";
 export { decodeRPack, encodeRPack, RPACK_DECODE_MAP, RPACK_ENCODE_MAP } from "./rpack.ts";
