@@ -2,7 +2,7 @@
 
 A lightweight, ultra-fast, **cache-first** LLM roleplay and chat engine modeled on [`pi`](https://github.com/lurenyi4/pi)'s minimalist TypeScript ESM monorepo architecture (Node 22+, zero Express/jQuery/webpack bloat).
 
-Built for **maximum prompt KV cache hit rates** on **Google Gemini** (Explicit & Implicit Context Caching) and **DeepSeek** (KV Prefix Caching + R1/V3 reasoning isolation), with drop-in compatibility for **RisuAI** (`.charx`, `.risum`, `.risup`/`.risupreset`, CBS macros, regex scripts), **SillyTavern** (Character Card V2/V3 PNG/JSON, presets, lorebooks), **ST-Prompt-Template** (EJS, `@@` decorators, `@INJECT`, `[InitialVariables]`, `[GENERATE:*]`, `[RENDER:*]`), and **JS-Slash-Runner** (`TavernHelper` + sandboxed iframe RPC).
+Built for **maximum prompt KV cache hit rates** on **Google Gemini** (Explicit & Implicit Context Caching) and **DeepSeek** (KV Prefix Caching + R1/V3 reasoning isolation), with drop-in compatibility for **RisuAI** (`.charx`, `.risum`, `.risup`/`.risupreset`, CBS macros, regex scripts, **Trigger V1/V2 & sandboxed `wasmoon` Lua 5.4 scripting**), **SillyTavern** (Character Card V2/V3 PNG/JSON, presets, lorebooks), **ST-Prompt-Template** (EJS, `@@` decorators, `@INJECT`, `[InitialVariables]`, `[GENERATE:*]`, `[RENDER:*]`), and **JS-Slash-Runner** (`TavernHelper` + sandboxed iframe RPC).
 
 ## Architecture
 
@@ -41,7 +41,7 @@ Because Tier 2 is always placed strictly **after** the Tier 0 + Tier 1 boundary,
 | `@pi-sillytavern/core` | Domain models (`CharacterCard`, `Preset`, `Lorebook`, `ChatSession`, `ChatMessage`, `RegexScript`, `ScopedVariables`), durable append-only JSONL session store (`JsonlChatStore`), and typed lifecycle `EventBus`. |
 | `@pi-sillytavern/prompt-engine` | 3-Tier Prefix Stability Compiler (`PromptCompiler`), deterministic lorebook matcher, Gemini & DeepSeek provider formatters, and `PromptCacheAnalyzer` for divergence & hit-rate diagnostics. |
 | `@pi-sillytavern/ai-bridge` | Unified streaming LLM client (`AIBridgeClient`) supporting Google Gemini (`@google/genai` with automatic explicit `cachedContents` lifecycle + implicit fallback), DeepSeek / OpenAI-compatible (`openai` SDK with `reasoning_content` & cache-hit parsing), and deterministic `FauxProvider`. |
-| `@pi-sillytavern/risu-compat` | Parsers and codecs for V2/V3 PNG cards, `.charx` archives, `.risum` modules, `.risup`/`.risupreset` presets, SillyTavern JSON presets/lorebooks, CBS macro evaluator (`deterministicMode`), and RisuAI/ST regex engine. |
+| `@pi-sillytavern/risu-compat` | Parsers and codecs for V2/V3 PNG cards, `.charx` archives, `.risum` modules, `.risup`/`.risupreset` presets, SillyTavern JSON presets/lorebooks, CBS macro evaluator (`deterministicMode`), RisuAI/ST regex engine, and RisuAI Trigger V1/V2 + sandboxed `wasmoon` Lua 5.4 runtime (`TriggerEngine`, `RisuLuaEngine`). |
 | `@pi-sillytavern/plugin-compat` | Cache-first `ST-Prompt-Template` engine (`PromptTemplatePlugin`, EJS sandbox, `@@` decorators, `@INJECT`, `[InitialVariables]`) and `JS-Slash-Runner` runtime (`TavernHelper`, `IframeRpcHost`, `generateIframeClientShim`, `extractIframeBlocks`). |
 
 ### Applications (`apps/*`)

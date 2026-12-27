@@ -177,3 +177,126 @@ export interface RegexScript {
 	minDepth?: number;
 	maxDepth?: number;
 }
+
+export type TriggerScriptType = "start" | "manual" | "after" | "output" | "input" | "display" | "request";
+
+export type TriggerConditionOperator = "=" | "!=" | ">" | "<" | ">=" | "<=" | "null" | "truthy";
+
+export interface TriggerVarCondition {
+	type: "var" | "value";
+	var: string;
+	value: string;
+	operator: TriggerConditionOperator;
+}
+
+export interface TriggerChatIndexCondition {
+	type: "chatindex";
+	value: string;
+	operator: TriggerConditionOperator;
+}
+
+export interface TriggerExistsCondition {
+	type: "exists";
+	value: string;
+	type2: "strict" | "loose" | "regex";
+	depth: number;
+}
+
+export interface TriggerGenericCondition {
+	type: string;
+	[key: string]: unknown;
+}
+
+export type TriggerCondition =
+	TriggerVarCondition | TriggerChatIndexCondition | TriggerExistsCondition | TriggerGenericCondition;
+
+export interface TriggerSetVarEffect {
+	type: "setvar";
+	operator: "=" | "+=" | "-=" | "*=" | "/=";
+	var: string;
+	value: string;
+}
+
+export interface TriggerSystemPromptEffect {
+	type: "systemprompt";
+	location?: "start" | "historyend" | "promptend";
+	value: string;
+}
+
+export interface TriggerImpersonateEffect {
+	type: "impersonate";
+	role: "user" | "char" | "assistant" | "system";
+	value: string;
+}
+
+export interface TriggerCommandEffect {
+	type: "command";
+	value: string;
+}
+
+export interface TriggerStopEffect {
+	type: "stop";
+}
+
+export interface TriggerRunTriggerEffect {
+	type: "runtrigger";
+	value: string;
+}
+
+export interface TriggerCutChatEffect {
+	type: "cutchat";
+	start: string;
+	end: string;
+}
+
+export interface TriggerModifyChatEffect {
+	type: "modifychat";
+	index: string;
+	value: string;
+}
+
+export interface TriggerShowAlertEffect {
+	type: "showalert";
+	alertType?: "normal" | "error" | "input" | "select";
+	value: string;
+	inputVar?: string;
+}
+
+export interface TriggerLuaEffect {
+	type: "triggerlua" | "triggercode";
+	code: string;
+}
+
+export interface TriggerV2HeaderEffect {
+	type: "v2Header";
+	code?: string;
+	indent?: number;
+	[key: string]: unknown;
+}
+
+export interface TriggerGenericEffect {
+	type: string;
+	[key: string]: unknown;
+}
+
+export type TriggerEffect =
+	| TriggerSetVarEffect
+	| TriggerSystemPromptEffect
+	| TriggerImpersonateEffect
+	| TriggerCommandEffect
+	| TriggerStopEffect
+	| TriggerRunTriggerEffect
+	| TriggerCutChatEffect
+	| TriggerModifyChatEffect
+	| TriggerShowAlertEffect
+	| TriggerLuaEffect
+	| TriggerV2HeaderEffect
+	| TriggerGenericEffect;
+
+export interface TriggerScript {
+	comment: string;
+	type: TriggerScriptType;
+	conditions: TriggerCondition[];
+	effect: TriggerEffect[];
+	lowLevelAccess?: boolean;
+}

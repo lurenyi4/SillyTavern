@@ -1,7 +1,8 @@
-import type { LorebookEntry, RegexScript } from "@pi-sillytavern/core";
+import type { LorebookEntry, RegexScript, TriggerScript } from "@pi-sillytavern/core";
 import { parseLorebookEntries } from "./lorebook-parser.ts";
 import { normalizeRegexScripts, type RisuCustomScript } from "./regex-engine.ts";
 import { decodeRPack, encodeRPack } from "./rpack.ts";
+import { normalizeTriggerScripts } from "./trigger-engine.ts";
 
 const RISUM_MAGIC = 111; // 0x6F
 const RISUM_VERSION = 0;
@@ -34,6 +35,7 @@ export interface ParsedRisumModule {
 	backgroundEmbedding?: string;
 	cjs?: string;
 	trigger: unknown[];
+	triggerScripts: TriggerScript[];
 	lorebookEntries: LorebookEntry[];
 	regexScripts: RegexScript[];
 	/** Decoded binary assets keyed by module asset name (or `asset_<index>`). */
@@ -123,6 +125,7 @@ export function parseRisum(data: Uint8Array): ParsedRisumModule {
 
 	const lorebookEntries = Array.isArray(mod.lorebook) ? parseLorebookEntries(mod.lorebook) : [];
 	const regexScripts = Array.isArray(mod.regex) ? normalizeRegexScripts(mod.regex) : [];
+	const triggerScripts = Array.isArray(mod.trigger) ? normalizeTriggerScripts(mod.trigger) : [];
 
 	return {
 		id: typeof mod.id === "string" && mod.id ? mod.id : "risu-module",
@@ -133,6 +136,7 @@ export function parseRisum(data: Uint8Array): ParsedRisumModule {
 		...(typeof mod.backgroundEmbedding === "string" ? { backgroundEmbedding: mod.backgroundEmbedding } : {}),
 		...(typeof mod.cjs === "string" ? { cjs: mod.cjs } : {}),
 		trigger: Array.isArray(mod.trigger) ? mod.trigger : [],
+		triggerScripts,
 		lorebookEntries,
 		regexScripts,
 		assets,

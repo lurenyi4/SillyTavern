@@ -516,4 +516,145 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 			await inspectServer.stop();
 		}
 	});
+
+	it("runs RisuAI Lua triggerscript across 2 SSE turns (onStart, onOutput, editDisplay, manual trigger) with 100% Tier 0 prefix stability", async () => {
+		const luaCode = `
+			function onStart(id)
+				setChatVar(id, "lua_turns", "0")
+				setState(id, "rpg", { gold = 100 })
+			end
+
+			function onOutput(id)
+				local n = tonumber(getChatVar(id, "lua_turns")) or 0
+				setChatVar(id, "lua_turns", tostring(n + 1))
+				local rpg = getState(id, "rpg") or { gold = 0 }
+				rpg.gold = (rpg.gold or 0) + 25
+				setState(id, "rpg", rpg)
+			end
+
+			function onButtonClick(id, data)
+				setChatVar(id, "manual_clicked", tostring(data))
+			end
+
+			listenEdit("editDisplay", function(id, text)
+				local n = getChatVar(id, "lua_turns")
+				return text .. " [LUA-HUD turns=" .. n .. "]"
+			end)
+		`;
+
+		const cardJson = {
+			spec: "chara_card_v3",
+			spec_version: "3.0",
+			data: {
+				name: "Selene",
+				description: `Selene is a clockwork oracle. ${"Immutable Tier 0 lore block. ".repeat(20)}`,
+				personality: "Mysterious and precise.",
+				scenario: "The Astral Observatory.",
+				first_mes: "The gears turn in silence.",
+				system_prompt: "You are Selene, the clockwork oracle.",
+				extensions: {
+					risuai: {
+						triggerscript: [
+							{
+								comment: "Selene Lua Engine",
+								type: "start",
+								conditions: [],
+								effect: [{ type: "triggerlua", code: luaCode }],
+							},
+						],
+					},
+				},
+			},
+		};
+
+		// 1. Import character card with Lua triggerscript
+		const importRes = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-Filename": "selene.json" },
+			body: JSON.stringify(cardJson),
+		});
+		expect(importRes.status).toBe(201);
+		const imported = (await importRes.json()) as { id: string; triggerScriptsCount: number };
+		expect(imported.triggerScriptsCount).toBe(1);
+
+		// 2. Create chat -> onStart executes and editDisplay decorates firstMes without mutating stored content
+		const createRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ characterId: imported.id, title: "Selene Lua Test" }),
+		});
+		expect(createRes.status).toBe(201);
+		const chat = (await createRes.json()) as {
+			id: string;
+			variables: Record<string, unknown>;
+			messages: Array<{ content: string; displayContent: string }>;
+		};
+		expect(chat.variables.lua_turns).toBe("0");
+		expect(JSON.parse(String(chat.variables.rpg))).toEqual({ gold: 100 });
+		expect(chat.messages[0].content).toBe("The gears turn in silence.");
+		expect(chat.messages[0].displayContent).toContain("[LUA-HUD turns=0]");
+
+		// 3. Turn 1 SSE
+		const t1Res = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ userInput: "Consult the astrolabe." }),
+		});
+		expect(t1Res.status).toBe(200);
+		const t1Events = parseSseStream(await t1Res.text());
+		const t1Meta = t1Events.find((e) => e.event === "meta")?.data;
+		const t1Done = t1Events.find((e) => e.event === "done")?.data;
+		expect(t1Meta.prefixHash).toBeTruthy();
+		expect(t1Done.message.displayContent).toContain("[LUA-HUD turns=1]");
+		expect(t1Done.message.content).not.toContain("[LUA-HUD");
+
+		// Verify persisted state after Turn 1
+		const viewAfterT1Res = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}`);
+		const viewAfterT1 = (await viewAfterT1Res.json()) as {
+			variables: Record<string, unknown>;
+			messages: Array<{ content: string; displayContent: string }>;
+		};
+		expect(viewAfterT1.variables.lua_turns).toBe("1");
+		expect(JSON.parse(String(viewAfterT1.variables.rpg))).toEqual({ gold: 125 });
+
+		// 4. Turn 2 SSE
+		const t2Res = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ userInput: "Read the second constellation." }),
+		});
+		expect(t2Res.status).toBe(200);
+		const t2Events = parseSseStream(await t2Res.text());
+		const t2Meta = t2Events.find((e) => e.event === "meta")?.data;
+		const t2Done = t2Events.find((e) => e.event === "done")?.data;
+
+		// Tier 0 prompt cache prefix hash MUST remain 100% identical across turns!
+		expect(t2Meta.prefixHash).toBe(t1Meta.prefixHash);
+		expect(t2Meta.tier0Preserved).toBe(true);
+
+		// editDisplay decorates rendered output without mutating stored history
+		expect(t2Done.message.displayContent).toContain("[LUA-HUD turns=2]");
+		expect(t2Done.message.content).not.toContain("[LUA-HUD");
+
+		const viewAfterT2Res = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}`);
+		const viewAfterT2 = (await viewAfterT2Res.json()) as {
+			variables: Record<string, unknown>;
+			messages: Array<{ content: string; displayContent: string }>;
+		};
+		expect(viewAfterT2.variables.lua_turns).toBe("2");
+		expect(JSON.parse(String(viewAfterT2.variables.rpg))).toEqual({ gold: 150 });
+		for (const msg of viewAfterT2.messages) {
+			expect(msg.content).not.toContain("[LUA-HUD");
+		}
+
+		// 5. Manual trigger endpoint (`onButtonClick`)
+		const manualRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/trigger`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ data: "orbit-pulse" }),
+		});
+		expect(manualRes.status).toBe(200);
+		const manualPayload = (await manualRes.json()) as { chat: { variables: Record<string, unknown> } };
+		expect(manualPayload.chat.variables.manual_clicked).toBe("orbit-pulse");
+	});
 });

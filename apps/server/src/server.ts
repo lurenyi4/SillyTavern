@@ -375,6 +375,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					return;
 				}
 				if (method === "DELETE") {
+					orchestrator.disposeChat(chatId);
 					await store.deleteChat(chatId);
 					sendJson(res, 200, { deleted: true, id: chatId });
 					return;
@@ -402,6 +403,13 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				const body = await readJsonBody<unknown>(req);
 				const rpcResponse = await orchestrator.executeRpc(chatId, body);
 				sendJson(res, 200, rpcResponse);
+				return;
+			}
+
+			if (sub === "trigger" && method === "POST") {
+				const body = await readJsonBody<{ triggerName?: string; data?: string }>(req);
+				const triggerRes = await orchestrator.runManualTrigger(chatId, body);
+				sendJson(res, 200, triggerRes);
 				return;
 			}
 
@@ -526,6 +534,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			};
 		},
 		async stop() {
+			orchestrator.dispose();
 			await new Promise<void>((resolveClose) => {
 				httpServer.close(() => resolveClose());
 			});

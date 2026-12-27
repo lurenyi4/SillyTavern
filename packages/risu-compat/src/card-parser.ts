@@ -1,10 +1,11 @@
 import { inflateSync } from "node:zlib";
-import type { CharacterAsset, CharacterCard, Lorebook, RegexScript } from "@pi-sillytavern/core";
+import type { CharacterAsset, CharacterCard, Lorebook, RegexScript, TriggerScript } from "@pi-sillytavern/core";
 import { crc32Parts } from "./binary/crc32.ts";
 import { findZipStartOffset, hasZipEocd, isZipBuffer, readZip } from "./binary/zip.ts";
 import { parseLorebook } from "./lorebook-parser.ts";
 import { normalizeRegexScripts } from "./regex-engine.ts";
 import { type ParsedRisumModule, parseRisum } from "./risum-parser.ts";
+import { normalizeTriggerScripts } from "./trigger-engine.ts";
 
 const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 const textDecoder = new TextDecoder("utf-8");
@@ -17,6 +18,7 @@ export interface ParsedCharacterBundle {
 	card: CharacterCard;
 	lorebooks: Lorebook[];
 	regexScripts: RegexScript[];
+	triggerScripts: TriggerScript[];
 	modules: ParsedRisumModule[];
 	assets: Map<string, Uint8Array>;
 	/** Preserved PNG avatar bytes when parsed from PNG or `.charx` icon asset. */
@@ -174,6 +176,7 @@ function normalizeCardObject(raw: unknown): {
 	detectedSpec: "v1" | "v2" | "v3";
 	lorebooks: Lorebook[];
 	regexScripts: RegexScript[];
+	triggerScripts: TriggerScript[];
 } {
 	const root = asRecord(raw);
 	if (!root) {
@@ -218,12 +221,19 @@ function normalizeCardObject(raw: unknown): {
 	}
 
 	const regexScripts: RegexScript[] = [];
+	const triggerScripts: TriggerScript[] = [];
 	const risuai = asRecord(extensions.risuai);
 	if (risuai && Array.isArray(risuai.customScripts)) {
 		regexScripts.push(...normalizeRegexScripts(risuai.customScripts));
 	}
 	if (Array.isArray(extensions.regex_scripts)) {
 		regexScripts.push(...normalizeRegexScripts(extensions.regex_scripts));
+	}
+	if (risuai && Array.isArray(risuai.triggerscript)) {
+		triggerScripts.push(...normalizeTriggerScripts(risuai.triggerscript));
+	}
+	if (risuai && Array.isArray(risuai.triggers)) {
+		triggerScripts.push(...normalizeTriggerScripts(risuai.triggers));
 	}
 
 	const assets = normalizeAssets(src.assets);
@@ -260,7 +270,7 @@ function normalizeCardObject(raw: unknown): {
 		extensions,
 	};
 
-	return { card, detectedSpec, lorebooks, regexScripts };
+	return { card, detectedSpec, lorebooks, regexScripts, triggerScripts };
 }
 
 function parsePngCard(bytes: Uint8Array): ParsedCharacterBundle {
@@ -294,13 +304,14 @@ function parsePngCard(bytes: Uint8Array): ParsedCharacterBundle {
 
 	const decodedJson = Buffer.from(chosenPayload.trim(), "base64").toString("utf-8");
 	const raw = JSON.parse(decodedJson) as unknown;
-	const { card, lorebooks, regexScripts } = normalizeCardObject(raw);
+	const { card, lorebooks, regexScripts, triggerScripts } = normalizeCardObject(raw);
 
 	return {
 		format: ccv3Text ? "png-v3" : "png-v2",
 		card,
 		lorebooks,
 		regexScripts,
+		triggerScripts,
 		modules: [],
 		assets,
 		avatar: new Uint8Array(bytes),
@@ -315,7 +326,7 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
 	}
 
 	const rawCard = JSON.parse(textDecoder.decode(cardJsonBytes)) as unknown;
-	const { card, lorebooks, regexScripts } = normalizeCardObject(rawCard);
+	const { card, lorebooks, regexScripts, triggerScripts } = normalizeCardObject(rawCard);
 
 	const modules: ParsedRisumModule[] = [];
 	const assets = new Map<string, Uint8Array>();
@@ -334,6 +345,9 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
 		}
 		if (parsedModule.regexScripts.length > 0) {
 			regexScripts.push(...parsedModule.regexScripts);
+		}
+		if (parsedModule.triggerScripts.length > 0) {
+			triggerScripts.push(...parsedModule.triggerScripts);
 		}
 		for (const [assetName, assetData] of parsedModule.assets) {
 			assets.set(`module/${assetName}`, assetData);
@@ -371,6 +385,7 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
 		card,
 		lorebooks,
 		regexScripts,
+		triggerScripts,
 		modules,
 		assets,
 		...(avatar !== undefined ? { avatar } : {}),
@@ -383,12 +398,13 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
 export function parseCharacterCard(input: Uint8Array | string, filename?: string): ParsedCharacterBundle {
 	if (typeof input === "string") {
 		const raw = JSON.parse(input) as unknown;
-		const { card, detectedSpec, lorebooks, regexScripts } = normalizeCardObject(raw);
+		const { card, detectedSpec, lorebooks, regexScripts, triggerScripts } = normalizeCardObject(raw);
 		return {
 			format: detectedSpec === "v3" ? "json-v3" : detectedSpec === "v2" ? "json-v2" : "json-v1",
 			card,
 			lorebooks,
 			regexScripts,
+			triggerScripts,
 			modules: [],
 			assets: new Map(),
 		};
@@ -405,12 +421,13 @@ export function parseCharacterCard(input: Uint8Array | string, filename?: string
 	// Fallback: UTF-8 JSON buffer
 	const jsonText = textDecoder.decode(input);
 	const raw = JSON.parse(jsonText) as unknown;
-	const { card, detectedSpec, lorebooks, regexScripts } = normalizeCardObject(raw);
+	const { card, detectedSpec, lorebooks, regexScripts, triggerScripts } = normalizeCardObject(raw);
 	return {
 		format: detectedSpec === "v3" ? "json-v3" : detectedSpec === "v2" ? "json-v2" : "json-v1",
 		card,
 		lorebooks,
 		regexScripts,
+		triggerScripts,
 		modules: [],
 		assets: new Map(),
 	};

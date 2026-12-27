@@ -8,6 +8,7 @@ import {
 	type Lorebook,
 	type Preset,
 	type RegexScript,
+	type TriggerScript,
 } from "@pi-sillytavern/core";
 
 export interface StoredModule {
@@ -17,6 +18,7 @@ export interface StoredModule {
 	namespace?: string;
 	lorebookId?: string;
 	regexScripts: RegexScript[];
+	triggerScripts?: TriggerScript[];
 	backgroundEmbedding?: string;
 	assetKeys: string[];
 	createdAt: number;
@@ -107,6 +109,7 @@ export class FileDataStore {
 	private readonly lorebooksDir: string;
 	private readonly modulesDir: string;
 	private readonly regexDir: string;
+	private readonly triggersDir: string;
 	private readonly assetsDir: string;
 	private readonly settingsPath: string;
 
@@ -117,6 +120,7 @@ export class FileDataStore {
 		this.lorebooksDir = join(this.dataDir, "lorebooks");
 		this.modulesDir = join(this.dataDir, "modules");
 		this.regexDir = join(this.dataDir, "regex");
+		this.triggersDir = join(this.dataDir, "triggers");
 		this.assetsDir = join(this.dataDir, "assets");
 		this.settingsPath = join(this.dataDir, "settings.json");
 		this.chatStore = new JsonlChatStore({ directory: join(this.dataDir, "chats") });
@@ -129,6 +133,7 @@ export class FileDataStore {
 			mkdir(this.lorebooksDir, { recursive: true }),
 			mkdir(this.modulesDir, { recursive: true }),
 			mkdir(this.regexDir, { recursive: true }),
+			mkdir(this.triggersDir, { recursive: true }),
 			mkdir(this.assetsDir, { recursive: true }),
 			mkdir(this.chatStore.directory, { recursive: true }),
 		]);
@@ -269,6 +274,23 @@ export class FileDataStore {
 	async saveRegexScripts(ownerId: string, scripts: RegexScript[]): Promise<void> {
 		const safeOwner = sanitizeId(ownerId, "regex");
 		await atomicWriteJson(join(this.regexDir, `${safeOwner}.json`), scripts);
+	}
+
+	// ---- Trigger Scripts ----
+
+	async listTriggerScripts(ownerId?: string): Promise<TriggerScript[]> {
+		if (ownerId) {
+			assertSafeId(ownerId);
+			const saved = await readJsonFile<TriggerScript[]>(join(this.triggersDir, `${ownerId}.json`));
+			return saved ?? [];
+		}
+		const allLists = await listJsonCollection<TriggerScript[]>(this.triggersDir);
+		return allLists.flat();
+	}
+
+	async saveTriggerScripts(ownerId: string, scripts: TriggerScript[]): Promise<void> {
+		const safeOwner = sanitizeId(ownerId, "trigger");
+		await atomicWriteJson(join(this.triggersDir, `${safeOwner}.json`), scripts);
 	}
 
 	// ---- Binary Assets (.charx / .risum / avatar) ----

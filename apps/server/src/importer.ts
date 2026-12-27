@@ -21,6 +21,7 @@ export interface ImportResult {
 	lorebooks?: Lorebook[];
 	module?: StoredModule;
 	regexScriptsCount: number;
+	triggerScriptsCount: number;
 	assetsCount: number;
 }
 
@@ -88,6 +89,9 @@ export async function importArtifact(
 		if (parsed.regexScripts.length > 0) {
 			await store.saveRegexScripts(modId, parsed.regexScripts);
 		}
+		if (parsed.triggerScripts.length > 0) {
+			await store.saveTriggerScripts(modId, parsed.triggerScripts);
+		}
 
 		const assetKeys: string[] = [];
 		for (const [assetName, assetBytes] of parsed.assets.entries()) {
@@ -102,6 +106,7 @@ export async function importArtifact(
 			namespace: parsed.namespace,
 			lorebookId: lorebook?.id,
 			regexScripts: parsed.regexScripts,
+			triggerScripts: parsed.triggerScripts,
 			backgroundEmbedding: parsed.backgroundEmbedding,
 			assetKeys,
 			createdAt: Date.now(),
@@ -115,6 +120,7 @@ export async function importArtifact(
 			module: savedModule,
 			lorebooks: lorebook ? [lorebook] : [],
 			regexScriptsCount: parsed.regexScripts.length,
+			triggerScriptsCount: parsed.triggerScripts.length,
 			assetsCount: assetKeys.length,
 		};
 	}
@@ -130,6 +136,7 @@ export async function importArtifact(
 			name: saved.name,
 			preset: saved,
 			regexScriptsCount: 0,
+			triggerScriptsCount: 0,
 			assetsCount: 0,
 		};
 	}
@@ -151,6 +158,9 @@ export async function importArtifact(
 		if (allRegex.length > 0) {
 			await store.saveRegexScripts(savedCard.id, allRegex);
 		}
+		if (bundle.triggerScripts.length > 0) {
+			await store.saveTriggerScripts(savedCard.id, bundle.triggerScripts);
+		}
 
 		let assetsCount = 0;
 		for (const [assetPath, assetBytes] of bundle.assets.entries()) {
@@ -170,6 +180,7 @@ export async function importArtifact(
 			character: savedCard,
 			lorebooks: savedLorebooks,
 			regexScriptsCount: allRegex.length,
+			triggerScriptsCount: bundle.triggerScripts.length,
 			assetsCount,
 		};
 	}
@@ -194,6 +205,7 @@ export async function importArtifact(
 			name: saved.name,
 			preset: saved,
 			regexScriptsCount: 0,
+			triggerScriptsCount: 0,
 			assetsCount: 0,
 		};
 	}
@@ -210,6 +222,7 @@ export async function importArtifact(
 			name: saved.name,
 			lorebooks: [saved],
 			regexScriptsCount: 0,
+			triggerScriptsCount: 0,
 			assetsCount: 0,
 		};
 	}
@@ -224,6 +237,9 @@ export async function importArtifact(
 	if (bundle.regexScripts.length > 0) {
 		await store.saveRegexScripts(savedCard.id, bundle.regexScripts);
 	}
+	if (bundle.triggerScripts.length > 0) {
+		await store.saveTriggerScripts(savedCard.id, bundle.triggerScripts);
+	}
 	return {
 		kind: "character",
 		format: bundle.format,
@@ -232,6 +248,7 @@ export async function importArtifact(
 		character: savedCard,
 		lorebooks: savedLorebooks,
 		regexScriptsCount: bundle.regexScripts.length,
+		triggerScriptsCount: bundle.triggerScripts.length,
 		assetsCount: 0,
 	};
 }
